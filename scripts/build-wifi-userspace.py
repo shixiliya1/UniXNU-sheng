@@ -82,7 +82,118 @@ detail = subprocess.run(["codesign", "--display", "--verbose=4", binary], check=
                         capture_output=True, text=True).stderr
 match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
 if not match: raise SystemExit("signed supplicant has no CDHash")
-(out / "etc/wifi/wpa_supplicant.conf").write_text("# Networks arrive from the native Wi-Fi control channel.\nap_scan=1\n")
+cli_src = component / f"out/wpa-{supplicant_target}/bin/wpa_cli"
+if not cli_src.is_file():
+    raise SystemExit(f"missing built wpa_cli: {cli_src}")
+cli_bin = out / "bin/unixnu-wpa_cli"
+shutil.copy2(cli_src, cli_bin)
+cli_bin.chmod(0o755)
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier",
+    "org.unixnu.wifi.wpa_cli", "--entitlements", entitlements, cli_bin], check=True)
+subprocess.run(["codesign", "--verify", "--strict", cli_bin], check=True)
+(out / "bin/campus-wifi").write_text("""#!/bin/sh
+set -u
+CLI="/private/var/ngpu/bin/unixnu-wpa_cli"
+SOCK="/private/var/run/wpa_supplicant"
+IFACE="en0"
+run_cli() { "$CLI" -p "$SOCK" -i "$IFACE" "$@"; }
+
+usage() {
+  echo "Usage:" >&2
+  echo "  sudo $0 status" >&2
+  echo "  sudo $0 disconnect" >&2
+  echo "  sudo $0 <SSID> <IDENTITY> <PASSWORD> [peap|ttls]" >&2
+  exit 2
+}
+
+[ "$#" -ge 1 ] || usage
+case "$1" in
+  status)
+    run_cli status
+    ifconfig "$IFACE"
+    exit 0
+    ;;
+  disconnect)
+    run_cli disconnect || true
+    run_cli remove_network all
+    exit 0
+    ;;
+esac
+
+[ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+SSID="$1"
+IDENT="$2"
+PASS="$3"
+METHOD="${4:-peap}"
+case "$METHOD" in
+  peap|PEAP)
+    EAP="PEAP"
+    PHASE2="auth=MSCHAPV2"
+    ;;
+  ttls|TTLS)
+    EAP="TTLS"
+    PHASE2="auth=PAP"
+    ;;
+  *)
+    echo "Unsupported EAP method: $METHOD (use peap or ttls)" >&2
+    exit 2
+    ;;
+esac
+
+SSID_HEX=$(printf '%s' "$SSID" | od -An -tx1 | tr -d ' \\t\\n')
+[ -n "$SSID_HEX" ] || { echo "Empty SSID" >&2; exit 2; }
+
+run_cli remove_network all >/dev/null || true
+NET_ID=$(run_cli add_network | tail -n 1 | tr -d ' \\r\\n')
+case "$NET_ID" in
+  ''|*[!0-9]*)
+    echo "add_network failed: $NET_ID" >&2
+    exit 1
+    ;;
+esac
+
+set_net() {
+  RES=$(run_cli set_network "$NET_ID" "$1" "$2")
+  if [ "$RES" != "OK" ]; then
+    echo "set_network $1 failed: $RES" >&2
+    run_cli remove_network "$NET_ID" >/dev/null || true
+    exit 1
+  fi
+}
+
+set_net ssid "$SSID_HEX"
+set_net key_mgmt "WPA-EAP WPA-EAP-SHA256"
+set_net eap "$EAP"
+set_net phase2 "\\"$PHASE2\\""
+set_net identity "\\"$IDENT\\""
+set_net password "\\"$PASS\\""
+set_net proto "WPA RSN"
+set_net pairwise "CCMP TKIP"
+set_net group "CCMP TKIP"
+set_net ieee80211w 1
+set_net scan_ssid 1
+
+RES=$(run_cli select_network "$NET_ID")
+if [ "$RES" != "OK" ]; then
+  echo "select_network failed: $RES" >&2
+  exit 1
+fi
+
+i=0
+while [ "$i" -lt 15 ]; do
+  ST=$(run_cli status 2>/dev/null || true)
+  if printf '%s\\n' "$ST" | grep -q '^wpa_state=COMPLETED$'; then
+    break
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+
+run_cli status
+ifconfig "$IFACE"
+""")
+(out / "bin/campus-wifi").chmod(0o755)
+(out / "etc/wifi/wpa_supplicant.conf").write_text("# Networks arrive from the native Wi-Fi control channel or unixnu-wpa_cli.\nctrl_interface=/private/var/run/wpa_supplicant\nap_scan=1\n")
 job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "/private/var/ngpu/bin/unixnu-wpa_supplicant" if macos else "/usr/libexec/unixnu-wpa_supplicant", "-Dsheng", "-ien0",
     "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],

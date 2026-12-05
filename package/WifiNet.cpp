@@ -140,6 +140,7 @@ lck_mtx_t *gLock;
 bool gPower = true;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
+bool gExternalJoin;     // external wpa_cli / 802.1X join active; protect from unsolicited wifid disconnects
 bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
@@ -216,6 +217,7 @@ void disconnect_user() {
   // The unattended test join (wifi-aj=2) keeps its network: the wireless daemon, which did not make this association, asks to
   // leave it within seconds (run108: joined three times, "link lost: reason 3" four times, no address).
   if (gKeepJoin) { log(6, "wifi-net: a disconnect request is not carried out (wifi-aj=2)"); return; }
+  if (gExternalJoin) { log(6, "wifi-net: keeping external 802.1X association"); return; }
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed;
   nw_wifi_disconnect();
@@ -252,16 +254,23 @@ void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanC
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
 void on_connect_done(int result) {
-  if (!gPower || gLinkSuppressed) {
-    log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
+  if (!gPower) {
+    log(6, "wifi-net: ignore join completion while powered off: %d", result);
     return;
   }
   nw_wifi_status snapshot; nw_wifi_status_get(&snapshot);
+  const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+  if (result == NW_RES_OK && snapshot.state == NW_STA_UP && !pending) {
+    gLinkSuppressed = false;
+    gExternalJoin = true;
+  } else if (gLinkSuppressed) {
+    log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
+    return;
+  }
   if (result == NW_RES_OK && snapshot.state != NW_STA_UP) {
     log(6, "wifi-net: ignore authorization without an active link"); return;
   }
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
-  const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   log(6, "wifi-net: join finished: module result %d", result);
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
@@ -274,6 +283,7 @@ void on_connect_done(int result) {
 }
 void on_link_lost(int reason) {
   log(6, "wifi-net: link lost: reason %d", reason);
+  gExternalJoin = false;
   gAssocResult = kAssocFailed;
   post_link_down(true, reason);
 }
@@ -633,11 +643,12 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) { gExternalJoin = false; disconnect_user(); } nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
-        nw_wifi_status current; nw_wifi_status_get(&current);
+        gExternalJoin = false;
+      nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
       }
       // The channels asked for go with it (WifiScan.h sheng_wifi_scan_frequencies): every band took longer than the scan is waited for.
@@ -697,6 +708,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (!gPower) return ENETDOWN;
       // Consult the physical snapshot too: a just-requested disconnect may not
       // have drained yet, even though getters already report the link as down.
+      gExternalJoin = false;
       nw_wifi_status current; nw_wifi_status_get(&current);
       if (current.state >= NW_STA_AUTH) {
         // A matching name does not authenticate the supplied credential.

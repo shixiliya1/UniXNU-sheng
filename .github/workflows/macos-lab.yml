@@ -229,6 +229,82 @@ jobs:
           subprocess.run(['git', '-C', str(dst), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', fb['commit']], check=True)
           subprocess.run(['git', '-C', str(dst), 'checkout', '--detach', fb['commit']], check=True)
           PYTHON
+      - name: Patch Ath12kWifi for 802.1X and verify cached data.dbr
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          from pathlib import Path
+
+          dbr = Path('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr')
+          assert dbr.is_file(), f'Expected cached data.dbr missing at {dbr}'
+          dbr_sha = hashlib.sha256(dbr.read_bytes()).hexdigest()
+          expected_dbr = '1a635f850f095ef8a4c394715ebd06cadab83ff3c34540f9234fdbe2c14c83f7'
+          assert dbr_sha == expected_dbr, f'Cached data.dbr SHA-256 mismatch: {dbr_sha} != {expected_dbr}'
+          print('Verified cached data.dbr SHA-256:', dbr_sha)
+
+          ctrl = Path('device/drivers/Ath12kWifi/src/nw_cfg80211_control.c')
+          c_src = ctrl.read_text()
+          c_old = '(akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE))'
+          c_new = '(akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE && akm != WLAN_AKM_SUITE_8021X && akm != WLAN_AKM_SUITE_8021X_SHA256))'
+          assert c_old in c_src, 'Target AKM whitelist not found in nw_cfg80211_control.c'
+          ctrl.write_text(c_src.replace(c_old, c_new, 1))
+
+          drv = Path('device/drivers/Ath12kWifi/userspace/driver_sheng.c')
+          d_src = drv.read_text()
+          d_old = (
+              '  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA_PSK | WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |\n'
+              '                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE;'
+          )
+          d_new = (
+              '  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA_PSK | WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |\n'
+              '                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE |\n'
+              '                                WPA_DRIVER_CAPA_KEY_MGMT_WPA | WPA_DRIVER_CAPA_KEY_MGMT_WPA2 |\n'
+              '                                WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA256;'
+          )
+          assert d_old in d_src, 'Target capability.key_mgmt not found in driver_sheng.c'
+          drv.write_text(d_src.replace(d_old, d_new, 1))
+
+          cfg = Path('device/drivers/Ath12kWifi/userspace/supplicant.config')
+          cfg_src = cfg.read_text()
+          cfg_add = (
+              '\nCONFIG_IEEE8021X_EAPOL=y\n'
+              'CONFIG_TLSV11=y\n'
+              'CONFIG_TLSV12=y\n'
+              'CONFIG_EAP_PEAP=y\n'
+              'CONFIG_EAP_MSCHAPV2=y\n'
+              'CONFIG_EAP_TTLS=y\n'
+              'CONFIG_EAP_TLS=y\n'
+              'CONFIG_EAP_GTC=y\n'
+              'CONFIG_EAP_MD5=y\n'
+          )
+          cfg.write_text(cfg_src.rstrip() + cfg_add)
+
+          bs = Path('device/drivers/Ath12kWifi/tools/build-supplicant.py')
+          b_src = bs.read_text()
+          b_old1 = 'command = ["make", f"-j{args.jobs}", "wpa_supplicant", "V=1", f"CC={compiler}",'
+          b_new1 = 'command = ["make", f"-j{args.jobs}", "wpa_supplicant", "wpa_cli", "V=1", f"CC={compiler}",'
+          assert b_old1 in b_src, 'Target make command not found in build-supplicant.py'
+          b_src = b_src.replace(b_old1, b_new1, 1)
+
+          b_old2 = '(root / "out/wpa-src/wpa_supplicant/wpa_supplicant").unlink(missing_ok=True)'
+          b_new2 = (
+              '(root / "out/wpa-src/wpa_supplicant/wpa_supplicant").unlink(missing_ok=True)\n'
+              '(root / "out/wpa-src/wpa_supplicant/wpa_cli").unlink(missing_ok=True)'
+          )
+          assert b_old2 in b_src, 'Target unlink line not found in build-supplicant.py'
+          b_src = b_src.replace(b_old2, b_new2, 1)
+
+          b_old3 = 'shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)'
+          b_new3 = (
+              'shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)\n'
+              'shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_cli", output / "bin/wpa_cli")'
+          )
+          assert b_old3 in b_src, 'Target copy line not found in build-supplicant.py'
+          b_src = b_src.replace(b_old3, b_new3, 1)
+
+          bs.write_text(b_src)
+          print('Successfully patched Ath12kWifi for 802.1X EAP and wpa_cli')
+          PYTHON
       - name: Prepare installation
         working-directory: UniXNU
         run: |
