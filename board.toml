@@ -283,7 +283,7 @@ ramdisk_max_bytes = 199229440
 # The persistent Data store sits below the 1 GiB log reserve at the end of the target partition and must clear the root image
 # (~16.4 GiB with OS, SystemOS, App and their .vroot tables). Defaulted to 80 GiB for a 100 GiB dual-boot unixnu partition
 # (~16.4 GiB root + 1 GiB log reserve + 80 GiB Data = ~97.4 GiB); update via scripts/configure-dualboot.py or workflow inputs.
-"data_gib" = 80
+"data_gib" = 108
 # The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
 "boot_shims" = true
 # The audio server plug-in as a macOS driver bundle in /Library/Audio/Plug-Ins/HAL (Library/ files of the addon).
@@ -311,3 +311,6 @@ ramdisk_max_bytes = 199229440
 # Before building for a 512 GB tablet, supply the actual unixnu partition LBAs from plan.json via scripts/configure-dualboot.py
 # or the macos-lab.yml workflow inputs (first_lba / last_lba / lba_bytes).
 "partition" = "unixnu"
+"first_lba" = 95030016
+"last_lba" = 128584447
+"lba_bytes" = 4096
