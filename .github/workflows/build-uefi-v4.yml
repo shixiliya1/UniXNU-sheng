@@ -84,21 +84,31 @@ jobs:
           PYTHON
       - name: Verify UniXNURamDiskDxe patch
         run: grep -q 'FindPackedPayload' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
-      - name: Patch MemoryMapLib for 12 GiB high-bank holes
+      - name: Patch MemoryMapLib for TZ/MPSS and 12 GiB holes
         run: |
           python3 - <<'PYTHON'
           from pathlib import Path
           p = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c')
           src = p.read_text()
-          target = 'if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||'
-          replacement = (
-              'if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||\n'
+          target1 = 'if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||'
+          replacement1 = (
+              'if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||\n'
+              '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8a800000ULL, 0x9b080000ULL}) ||\n'
+              '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xe3940000ULL}) ||\n'
+              '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xe6720000ULL, 0xffe00000ULL}) ||\n'
               '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8b9000000ULL, 0x8c0000000ULL}) ||\n'
               '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xafc000000ULL, 0xb00000000ULL}) ||'
           )
-          assert target in src, 'Target ShengCut line not found in MemoryMapLib.c'
-          p.write_text(src.replace(target, replacement, 1))
-          print('Patched MemoryMapLib.c to exclude 0x8b9000000..0x8c0000000 and 0xafc000000..0xb00000000')
+          assert target1 in src, 'Target ShengCut line not found in MemoryMapLib.c'
+          src = src.replace(target1, replacement1, 1)
+
+          target2 = 'MpssDisabled = Value != NULL && Length == 9 && CompareMem (Value, "disabled", 9) == 0;'
+          replacement2 = 'MpssDisabled = FALSE; (VOID)Value;'
+          assert target2 in src, 'Target MpssDisabled line not found in MemoryMapLib.c'
+          src = src.replace(target2, replacement2, 1)
+
+          p.write_text(src)
+          print('Patched MemoryMapLib.c: cut TZ/MPSS/12G holes and disabled PIL reclaim')
           PYTHON
       - name: Build UEFI firmware and BootShim
         run: |
