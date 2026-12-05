@@ -84,6 +84,10 @@ jobs:
           PYTHON
       - name: Verify UniXNURamDiskDxe patch
         run: grep -q 'FindPackedPayload' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+      - name: Host compile check for ShengGptSwitch.h
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -DUNIXNU_HOST_TEST -x c -c UniXNU/package/UniXNUPkg/Library/UniXNULib/ShengGptSwitch.h -o /tmp/gpt_switch_test.o
+          rm -f /tmp/gpt_switch_test.o
       - name: Patch MemoryMapLib for 12 GiB holes and 6 GiB bootstrap cap
         run: |
           python3 - <<'PYTHON'
@@ -98,8 +102,18 @@ jobs:
               '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa00000000ULL, 0x1000000000ULL}) ||'
           )
           assert target in src, 'Target ShengCut line not found in MemoryMapLib.c'
-          p.write_text(src.replace(target, replacement, 1))
-          print('Patched 12 GiB MemoryMapLib.c to exclude 0x8b9000000..0x8c0000000 and cap high bank at 0xa00000000 (6 GiB)')
+          src = src.replace(target, replacement, 1)
+
+          ufs_target = '  {"CRYPTO0 CRYPTO", 0x01DC0000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},'
+          ufs_repl = (
+              '  {"UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n'
+              '  {"CRYPTO0 CRYPTO", 0x01DC0000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},'
+          )
+          assert ufs_target in src, 'Target CRYPTO0 CRYPTO line not found in MemoryMapLib.c'
+          src = src.replace(ufs_target, ufs_repl, 1)
+
+          p.write_text(src)
+          print('Patched 12 GiB MemoryMapLib.c: added UFS MMIO + 6 GiB high-bank cap')
           PYTHON
       - name: Build UEFI firmware and BootShim
         run: |
