@@ -1,0 +1,111 @@
+name: build uefi v4
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: dualboot-unixnu
+      sheng_ufs_ref:
+        description: ShengUfs branch or commit
+        type: string
+        default: dualboot-unixnu
+
+permissions:
+  contents: read
+
+jobs:
+  uefi:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - name: Check out patched ShengUfs
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ format('{0}/ShengUfs', github.repository_owner) }}
+          ref: ${{ inputs.sheng_ufs_ref }}
+          path: device/drivers/ShengUfs
+      - name: Pin patched ShengUfs submodule in device index
+        env:
+          SHENG_UFS_REPO: ${{ format('{0}/ShengUfs', github.repository_owner) }}
+        run: |
+          grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
+          git -C device config submodule.drivers/ShengUfs.url "https://github.com/${SHENG_UFS_REPO}.git"
+          git -C device add drivers/ShengUfs
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ format('{0}/UniXNU', github.repository_owner) }}
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Restore build inputs
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-build-v1-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            device/.cache/firmware
+      - name: Install firmware build tools
+        run: |
+          brew install dtc llvm@22 lld@22
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir()
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link', 'llvm-objcopy', 'llvm-nm'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+          with Path(os.environ['GITHUB_ENV']).open('a') as output:
+              output.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          with Path(os.environ['GITHUB_PATH']).open('a') as path_file:
+              path_file.write(str(toolchain) + '\n')
+          PYTHON
+      - name: Verify UniXNURamDiskDxe patch
+        run: grep -q 'FindPackedPayload' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+      - name: Build UEFI firmware and BootShim
+        run: |
+          (cd UniXNU && ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27 && ./unixnu fetch --os macos-27 && ./unixnu build firmware -D ../device --uefi ../uefi-sheng --os macos-27)
+          python3 - <<'PYTHON'
+          import gzip, sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0, 'UniXNU/scripts')
+          from unixnu.bootimg import compile_shim
+          fd_path = Path('uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd')
+          fd = fd_path.read_bytes()
+          assert len(fd) == 0x300000, f'Unexpected FD size {len(fd):#x}'
+          with tempfile.TemporaryDirectory() as tmp:
+              shim = compile_shim(Path('uefi-sheng'), 0xA7100000, 0x300000, True, Path(tmp))
+          out = Path('artifacts')
+          out.mkdir(exist_ok=True)
+          (out / 'SILICIUM_UEFI.fd').write_bytes(fd)
+          (out / 'shim.bin').write_bytes(shim)
+          (out / 'uefi-v4-kernel.gz').write_bytes(gzip.compress(shim + fd, mtime=0))
+          print('Built artifacts/uefi-v4-kernel.gz:', (out / 'uefi-v4-kernel.gz').stat().st_size, 'bytes')
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-uefi-v4
+          path: artifacts/
+          retention-days: 1
