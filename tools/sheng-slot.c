@@ -384,22 +384,41 @@ static int process_lun(const char *dev, const char *marker, char target, int dry
   }
   uint64_t bak_alt = 0, bak_plba = 0;
   uint32_t bak_nent = 0, bak_ecrc = 0;
-  if (!gpt_validate_header(bak_hdr, alt_lba, &bak_alt, &bak_plba, &bak_nent, &bak_ecrc) ||
-      bak_alt != 1ULL || bak_nent != nent || bak_ecrc != pri_ecrc ||
-      bak_plba < part_lba + ent_blocks || bak_plba + ent_blocks > alt_lba) {
-    fprintf(stderr, "%s: invalid backup GPT header\n", dev);
-    close(fd);
-    return -1;
-  }
-  if (pread_full(fd, bak_entries, ent_blocks * GPT_SECTOR_SIZE, bak_plba) != 0 ||
-      gpt_crc32(bak_entries, nent * GPT_ENTRY_SIZE) != bak_ecrc) {
-    fprintf(stderr, "%s: backup entries CRC mismatch\n", dev);
-    close(fd);
-    return -1;
+  int need_resync = 0;
+  int bak_hdr_ok = gpt_validate_header(bak_hdr, alt_lba, &bak_alt, &bak_plba, &bak_nent, &bak_ecrc);
+  if (bak_hdr_ok && bak_alt == 1ULL && bak_nent == nent &&
+      bak_plba >= part_lba + ent_blocks && bak_plba + ent_blocks <= alt_lba) {
+    if (bak_ecrc != pri_ecrc) {
+      printf("%s: note: backup ecrc 0x%08x != primary 0x%08x (resyncing)\n",
+             dev, bak_ecrc, pri_ecrc);
+      need_resync = 1;
+    } else if (pread_full(fd, bak_entries, ent_blocks * GPT_SECTOR_SIZE, bak_plba) != 0 ||
+               gpt_crc32(bak_entries, nent * GPT_ENTRY_SIZE) != bak_ecrc) {
+      printf("%s: note: backup entries crc mismatch (resyncing)\n", dev);
+      need_resync = 1;
+    }
+  } else {
+    printf("%s: note: rebuilding backup GPT (sig=0x%016llx my=%llu alt=%llu plba=%llu nent=%u ecrc=0x%08x)\n",
+           dev,
+           (unsigned long long)read_le64(bak_hdr),
+           (unsigned long long)read_le64(bak_hdr + 24U),
+           (unsigned long long)read_le64(bak_hdr + 32U),
+           (unsigned long long)read_le64(bak_hdr + 72U),
+           read_le32(bak_hdr + 80U),
+           read_le32(bak_hdr + 88U));
+    memcpy(bak_hdr, pri_hdr, GPT_SECTOR_SIZE);
+    write_le64(bak_hdr + 24U, alt_lba);
+    write_le64(bak_hdr + 32U, 1ULL);
+    bak_plba = alt_lba - ((nent == 96U) ? 6ULL : 4ULL);
+    if (bak_plba < part_lba + ent_blocks || bak_plba + ent_blocks > alt_lba) {
+      bak_plba = alt_lba - ent_blocks;
+    }
+    write_le64(bak_hdr + 72U, bak_plba);
+    need_resync = 1;
   }
 
   int changed = gpt_switch_entries_to_slot(entries, nent, target);
-  if (!changed) {
+  if (!changed && !need_resync) {
     printf("%s: already slot %c\n", dev, target);
     close(fd);
     return 0;
@@ -432,8 +451,15 @@ static int process_lun(const char *dev, const char *marker, char target, int dry
     close(fd);
     return -1;
   }
+  if (pread_full(fd, verify, GPT_SECTOR_SIZE, alt_lba) != 0 ||
+      memcmp(verify, bak_hdr, GPT_SECTOR_SIZE) != 0) {
+    fprintf(stderr, "%s: backup header readback mismatch!\n", dev);
+    close(fd);
+    return -1;
+  }
 
-  printf("%s: switched to slot %c (verified)\n", dev, target);
+  printf("%s: %s slot %c (verified)\n",
+         dev, changed ? "switched to" : "resynced backup for", target);
   close(fd);
   return 0;
 }
@@ -562,6 +588,7 @@ static int run_selftest(void) {
 }
 
 int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IONBF, 0);
   static const struct {
     const char *dev;
     const char *marker;
