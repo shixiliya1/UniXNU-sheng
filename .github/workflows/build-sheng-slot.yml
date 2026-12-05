@@ -1,0 +1,39 @@
+name: build sheng-slot
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build
+        type: string
+        default: dualboot-unixnu
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install AArch64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu linux-libc-dev-arm64-cross file
+      - name: Host selftest and static AArch64 build
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror tools/sheng-slot.c -o /tmp/sheng-slot-host
+          /tmp/sheng-slot-host --selftest
+          mkdir -p artifacts
+          aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static tools/sheng-slot.c -o artifacts/sheng-slot
+          aarch64-linux-gnu-strip artifacts/sheng-slot
+          file artifacts/sheng-slot
+          ls -lh artifacts/sheng-slot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-slot-arm64
+          path: artifacts/sheng-slot
+          retention-days: 1
