@@ -3,10 +3,34 @@ name: sheng macOS lab
 on:
   workflow_dispatch:
     inputs:
+      core_repository:
+        description: UniXNU core repo (owner/name); empty defaults to <your-owner>/UniXNU
+        type: string
+        default: ''
       core_ref:
         description: UniXNU core branch or commit
         type: string
-        default: main
+        default: dualboot-unixnu
+      sheng_ufs_repository:
+        description: ShengUfs repo (owner/name); empty defaults to <your-owner>/ShengUfs
+        type: string
+        default: ''
+      sheng_ufs_ref:
+        description: ShengUfs branch or commit
+        type: string
+        default: dualboot-unixnu
+      unixnu_first_lba:
+        description: unixnu partition start LBA (4K sector) from plan.json
+        type: string
+        default: ''
+      unixnu_last_lba:
+        description: unixnu partition end LBA (4K sector) from plan.json
+        type: string
+        default: ''
+      data_gib:
+        description: Optional macOS Data volume size in GiB (auto-computed if empty)
+        type: string
+        default: ''
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -50,10 +74,23 @@ jobs:
         with:
           path: device
           submodules: recursive
+      - name: Check out patched ShengUfs
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sheng_ufs_repository || format('{0}/ShengUfs', github.repository_owner) }}
+          ref: ${{ inputs.sheng_ufs_ref }}
+          path: device/drivers/ShengUfs
+      - name: Pin patched ShengUfs submodule in device index
+        env:
+          SHENG_UFS_REPO: ${{ inputs.sheng_ufs_repository || format('{0}/ShengUfs', github.repository_owner) }}
+        run: |
+          grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
+          git -C device config submodule.drivers/ShengUfs.url "https://github.com/${SHENG_UFS_REPO}.git"
+          git -C device add drivers/ShengUfs
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: ${{ inputs.core_repository || format('{0}/UniXNU', github.repository_owner) }}
           ref: ${{ inputs.core_ref }}
           path: UniXNU
           submodules: recursive
@@ -142,6 +179,25 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+      - name: Configure and verify dual-boot geometry
+        env:
+          FIRST_LBA: ${{ inputs.unixnu_first_lba }}
+          LAST_LBA: ${{ inputs.unixnu_last_lba }}
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          if [ -n "$FIRST_LBA" ] || [ -n "$LAST_LBA" ]; then
+            if [ -z "$FIRST_LBA" ] || [ -z "$LAST_LBA" ]; then
+              echo "Both unixnu_first_lba and unixnu_last_lba must be provided together." >&2
+              exit 1
+            fi
+            args=(--first-lba "$FIRST_LBA" --last-lba "$LAST_LBA")
+            if [ -n "$DATA_GIB" ]; then
+              args+=(--data-gib "$DATA_GIB")
+            fi
+            python3 device/scripts/configure-dualboot.py "${args[@]}"
+          fi
+          python3 device/scripts/configure-dualboot.py --check
+          grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
       - name: Prepare installation
         working-directory: UniXNU
         run: |

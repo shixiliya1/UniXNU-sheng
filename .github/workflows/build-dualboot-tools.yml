@@ -1,0 +1,68 @@
+name: build dual-boot tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_repository:
+        description: UniXNU core repo (owner/name); empty defaults to <your-owner>/UniXNU
+        type: string
+        default: ''
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: dualboot-unixnu
+      sheng_ufs_repository:
+        description: ShengUfs repo (owner/name); empty defaults to <your-owner>/ShengUfs
+        type: string
+        default: ''
+      sheng_ufs_ref:
+        description: ShengUfs branch or commit
+        type: string
+        default: dualboot-unixnu
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository || format('{0}/UniXNU', github.repository_owner) }}
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+      - name: Check out ShengUfs sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sheng_ufs_repository || format('{0}/ShengUfs', github.repository_owner) }}
+          ref: ${{ inputs.sheng_ufs_ref }}
+          path: ShengUfs
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++ libssl-dev file
+      - name: Run dual_sys unit tests
+        run: python3 UniXNU/scripts/dual_sys/test_dual_sys.py
+      - name: Build and run ShengUfs RootLayout tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra ShengUfs/tests/RootLayout.cpp -lcrypto -o root-layout-test
+          ./root-layout-test
+      - name: Build static AArch64 f2fs-shrink helper
+        run: |
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink
+          file f2fs-shrink
+          sha256sum f2fs-shrink > f2fs-shrink.sha256
+      - name: Upload dual-boot helper artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dualboot-f2fs-shrink-aarch64
+          path: |
+            f2fs-shrink
+            f2fs-shrink.sha256
+          retention-days: 7
