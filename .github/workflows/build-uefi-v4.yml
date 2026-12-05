@@ -84,7 +84,7 @@ jobs:
           PYTHON
       - name: Verify UniXNURamDiskDxe patch
         run: grep -q 'FindPackedPayload' UniXNU/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
-      - name: Patch MemoryMapLib for 12 GiB high-bank holes
+      - name: Patch MemoryMapLib for 12 GiB holes and 6 GiB bootstrap cap
         run: |
           python3 - <<'PYTHON'
           from pathlib import Path
@@ -95,11 +95,11 @@ jobs:
           replacement = (
               'if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}) ||\n'
               '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8b9000000ULL, 0x8c0000000ULL}) ||\n'
-              '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xafc000000ULL, 0xb00000000ULL}) ||'
+              '      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xa00000000ULL, 0x1000000000ULL}) ||'
           )
           assert target in src, 'Target ShengCut line not found in MemoryMapLib.c'
           p.write_text(src.replace(target, replacement, 1))
-          print('Patched 12 GiB MemoryMapLib.c to exclude 0x8b9000000..0x8c0000000 and 0xafc000000..0xb00000000')
+          print('Patched 12 GiB MemoryMapLib.c to exclude 0x8b9000000..0x8c0000000 and cap high bank at 0xa00000000 (6 GiB)')
           PYTHON
       - name: Build UEFI firmware and BootShim
         run: |
