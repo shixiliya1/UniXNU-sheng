@@ -198,6 +198,16 @@ jobs:
           fi
           python3 device/scripts/configure-dualboot.py --check
           grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
+          python3 - <<'PY'
+          import os, re
+          seed = os.environ.get('UNIXNU_UNIQUE_CHIP_ID', '')
+          pw = os.environ.get('UNIXNU_LAB_PASSWORD', '')
+          if not re.fullmatch(r'[0-9a-fA-F]{8}', seed):
+              raise SystemExit(f'UNIXNU_UNIQUE_CHIP_ID must be 8 ASCII hex digits (len={len(seed)})')
+          if not pw or not pw.isascii() or '\n' in pw or '\r' in pw:
+              raise SystemExit(f'UNIXNU_LAB_PASSWORD must be clean single-line ASCII (len={len(pw)})')
+          print('Secrets format OK (8-hex chip ID, clean ASCII password)')
+          PY
       - name: Pre-fetch pinned Ath12kWifi FreeBSD commit
         run: |
           python3 - <<'PYTHON'
