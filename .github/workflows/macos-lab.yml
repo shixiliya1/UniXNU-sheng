@@ -198,6 +198,27 @@ jobs:
           fi
           python3 device/scripts/configure-dualboot.py --check
           grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
+      - name: Pre-fetch pinned Ath12kWifi FreeBSD commit
+        run: |
+          python3 - <<'PYTHON'
+          import json, shutil, subprocess
+          from pathlib import Path
+          lock = json.loads(Path('device/drivers/Ath12kWifi/tools/source-lock.json').read_text())
+          fb = lock['freebsd']
+          dst = Path('device/drivers/Ath12kWifi/deps/freebsd')
+          if dst.exists():
+              head = subprocess.run(['git', '-C', str(dst), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+              if head.returncode == 0 and head.stdout.strip() == fb['commit']:
+                  print('freebsd already at pinned commit', fb['commit'])
+                  raise SystemExit(0)
+              shutil.rmtree(dst)
+          dst.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', 'init', str(dst)], check=True)
+          subprocess.run(['git', '-C', str(dst), 'remote', 'add', 'origin', fb['url']], check=True)
+          subprocess.run(['git', '-C', str(dst), 'sparse-checkout', 'init', '--cone'], check=True)
+          subprocess.run(['git', '-C', str(dst), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', fb['commit']], check=True)
+          subprocess.run(['git', '-C', str(dst), 'checkout', '--detach', fb['commit']], check=True)
+          PYTHON
       - name: Prepare installation
         working-directory: UniXNU
         run: |
