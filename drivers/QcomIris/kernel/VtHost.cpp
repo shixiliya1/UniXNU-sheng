@@ -56,6 +56,7 @@ using namespace vtwire;
 extern "C" {
 
 int proc_selfpid(void);
+void proc_name(int pid, char *buf, int size);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -2363,6 +2364,34 @@ bool decodableFormat(const ImageDescription &d) {
     return false;
 }
 
+bool hasSubstr(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    for (; *hay; ++hay) {
+        const char *a = hay, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+// Aerial lock-screen wallpapers (multi-temporal-layer HEVC streams, or wallpaper/screensaver processes)
+// exhibit out-of-order frame jitter under decode-order VPU output (vt-order=1). Refuse them at dsta
+// (kVTVideoDecoderUnsupportedDataFormatErr) so VideoToolbox uses its software HEVC decoder in strict
+// display order while keeping QcomIris hardware decoding active for normal H.264/HEVC playback.
+// Override with vt-aerial-hw=1 to force hardware decoding for aerials.
+bool aerialSoftwareFallback(const ImageDescription &d, uint8_t temporalLayers) {
+    int allowHw = 0;
+    PE_parse_boot_argn("vt-aerial-hw", &allowHw, sizeof allowHw);
+    if (allowHw) return false;
+    char pname[64] = {};
+    proc_name(proc_selfpid(), pname, sizeof pname);
+    if (hasSubstr(pname, "Wallpaper") || hasSubstr(pname, "IdleAssets") || hasSubstr(pname, "ScreenSaver"))
+        return true;
+    if (d.codec != cc("avc1") && temporalLayers >= 4 && d.width >= 1920 && d.height >= 1080)
+        return true;
+    return false;
+}
+
 bool decodableSize(Session *s, uint32_t pixelformat) {
     uint32_t sizes[11] = {0, pixelformat};   // struct v4l2_frmsizeenum: index, pixel_format, type, stepwise, reserved
     const int r = ioctl(s, IocEnumFramesizes, sizes, sizeof sizes, sizeof sizes);
@@ -2493,6 +2522,11 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
         trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
               d.codec, d.extensionsSize, s->parameterSetsSize, s->parameterSetsCapacity);
         return -12909;
+    }
+    if (aerialSoftwareFallback(d, s->temporalLayers)) {
+        trace("vt aerial software fallback: codec %08x %ux%u temporal layers %u",
+              d.codec, d.width, d.height, s->temporalLayers);
+        return -12910;
     }
     trace("vt configuration: codec %08x NAL bytes %u length %u temporal layers %u delivery limit %u",
           d.codec, s->parameterSetsSize, s->nalLength, s->temporalLayers, s->deliveryLimitFps);
