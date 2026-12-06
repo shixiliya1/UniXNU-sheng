@@ -120,6 +120,291 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
+      - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10 carrier + VFX Reflection)
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          fe = Path('UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm')
+          assert fe.is_file(), f'Expected AdrenoMetal frontend missing at {fe}'
+          src = fe.read_text()
+
+          fe_patches = [
+              (
+                  '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)',
+                  '\n'.join([
+                      '@property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)',
+                      '@property(nonatomic) uint32_t xr10;    // the Apple XR10 format asked for, carried on BGR10A2Unorm/RGBA16Float (0: none)',
+                  ]),
+              ),
+              (
+                  'static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}',
+                  '\n'.join([
+                      'static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}',
+                      'static bool isXr10PixelFormat(uint64_t format) {return format==552 || format==553 || format==554 || format==555;}',
+                      'static uint64_t xr10CarrierFormat(uint64_t format) {return (format==554 || format==555)?94 /* MTLPixelFormatBGR10A2Unorm */:115 /* MTLPixelFormatRGBA16Float */;}',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' if(isPvrtc(out->format)) {',
+                      '  static std::atomic<bool> told;',
+                      '  if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\\n";(void)!write(2,note,strlen(note));}',
+                      '  out->format=pvrtcCarrier(out->format);out->usage|=MTLTextureUsageShaderRead;',
+                      ' }',
+                      ' return true;',
+                  ]),
+                  '\n'.join([
+                      ' if(isPvrtc(out->format)) {',
+                      '  static std::atomic<bool> told;',
+                      '  if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\\n";(void)!write(2,note,strlen(note));}',
+                      '  out->format=pvrtcCarrier(out->format);out->usage|=MTLTextureUsageShaderRead;',
+                      ' }',
+                      ' if(isXr10PixelFormat(out->format))out->format=xr10CarrierFormat(out->format);',
+                      ' return true;',
+                  ]),
+              ),
+              (
+                  '- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}',
+                  '- (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:(_xr10?_xr10:_descriptor.format));}',
+              ),
+              (
+                  '\n'.join([
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' return [self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];',
+                      '}',
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {',
+                      ' const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];',
+                      ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}',
+                      ' return (id<MTLTexture>)v;',
+                      '}',
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {',
+                      ' const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];',
+                      ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;}',
+                      ' return (id<MTLTexture>)v;',
+                      '}',
+                  ]),
+                  '\n'.join([
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {',
+                      ' const uint32_t origXr10=(_xr10 && isXr10PixelFormat(format))?(uint32_t)format:0;',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' else if(isXr10PixelFormat(format))format=(MTLPixelFormat)xr10CarrierFormat(format);',
+                      ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,0,nullptr,nullptr,true)];',
+                      ' if(v && origXr10)v.xr10=origXr10;',
+                      ' return (id<MTLTexture>)v;',
+                      '}',
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {',
+                      ' const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};',
+                      ' const uint32_t origXr10=(_xr10 && isXr10PixelFormat(format))?(uint32_t)format:0;',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' else if(isXr10PixelFormat(format))format=(MTLPixelFormat)xr10CarrierFormat(format);',
+                      ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view(_handle,format,type,l,s,false)];',
+                      ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}',
+                      ' return (id<MTLTexture>)v;',
+                      '}',
+                      '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {',
+                      ' const uint64_t l[2]={levels.location,levels.length},r[2]={slices.location,slices.length};',
+                      ' const uint32_t origXr10=(_xr10 && isXr10PixelFormat(format))?(uint32_t)format:0;',
+                      ' if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);',
+                      ' else if(isXr10PixelFormat(format))format=(MTLPixelFormat)xr10CarrierFormat(format);',
+                      ' NBTexture *v=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];',
+                      ' if(v){v.parentRelativeLevel=levels.location;v.parentRelativeSlice=slices.location;if(origXr10)v.xr10=origXr10;}',
+                      ' return (id<MTLTexture>)v;',
+                      '}',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}',
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;',
+                      '}',
+                  ]),
+                  '\n'.join([
+                      ' if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}',
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' if(isXr10PixelFormat(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;',
+                      ' texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;',
+                      '}',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}',
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;',
+                  ]),
+                  '\n'.join([
+                      ' if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}',
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' if(isXr10PixelFormat(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;',
+                      ' texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;',
+                  ]),
+                  '\n'.join([
+                      ' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;',
+                      ' if(isXr10PixelFormat(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;',
+                      ' texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      '@interface NBFunctionConstant : NSObject',
+                      '@property(nonatomic,copy) NSString *name;',
+                      '@property(nonatomic) MTLDataType type;',
+                      '@property(nonatomic) NSUInteger index;',
+                      '@property(nonatomic,getter=isRequired) BOOL required;',
+                      '@end',
+                      '@implementation NBFunctionConstant',
+                      '@end',
+                  ]),
+                  '\n'.join([
+                      '@interface NBFunctionConstant : NSObject',
+                      '@property(nonatomic,copy) NSString *name;',
+                      '@property(nonatomic) MTLDataType type;',
+                      '@property(nonatomic) NSUInteger index;',
+                      '@property(nonatomic) BOOL required;',
+                      '- (BOOL)isRequired;',
+                      '@end',
+                      '@implementation NBFunctionConstant',
+                      '- (BOOL)isRequired {return _required;}',
+                      '@end',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' for(unsigned i=0;i<8;i++) {',
+                      '  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];',
+                      '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,',
+                      '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};',
+                      ' }',
+                  ]),
+                  '\n'.join([
+                      ' for(unsigned i=0;i<8;i++) {',
+                      '  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];',
+                      '  const uint64_t fmt=(uint64_t)a.pixelFormat;',
+                      '  p->colors[i]={isXr10PixelFormat(fmt)?xr10CarrierFormat(fmt):fmt,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,',
+                      '      (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};',
+                      ' }',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;',
+                      ' texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;',
+                  ]),
+                  '\n'.join([
+                      ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;',
+                      ' else if(isXr10PixelFormat(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;',
+                      ' texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;',
+                      ' return (id<MTLTexture>)texture;',
+                      '}',
+                      '// The surface\'s pages are the texels:',
+                  ]),
+                  '\n'.join([
+                      ' if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;',
+                      ' else if(isXr10PixelFormat(d.pixelFormat))texture.xr10=(uint32_t)d.pixelFormat;',
+                      ' return (id<MTLTexture>)texture;',
+                      '}',
+                      '// The surface\'s pages are the texels:',
+                  ]),
+              ),
+              (
+                  ' for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;',
+                  ' for(unsigned i=0;i<8;i++){const uint64_t f=(uint64_t)d.colorAttachments[i].pixelFormat;p.formats[i]=isXr10PixelFormat(f)?xr10CarrierFormat(f):f;}',
+              ),
+              (
+                  '\n'.join([
+                      'static void installAnswers(Class cls) {',
+                      ' uint32_t kind=0;',
+                      ' for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {',
+                      '  SEL sel=sel_registerName(name);uint64_t value=0;',
+                      '  switch(kind) {',
+                      '  case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:',
+                      '   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}',
+                      '   // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its',
+                      '   // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the',
+                      '   // swap\'s surface was \'&w4a\', 8 bytes per pixel, and every swap was refused).',
+                      '   if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;',
+                  ]),
+                  '\n'.join([
+                      'static bool allowExtendedXr10Client() {',
+                      ' const char *name=getprogname();',
+                      ' if(!name || nativeIsRenderServer())return false;',
+                      ' if(strstr(name,"Poster") && strcmp(name,"PosterBoard"))return true;',
+                      ' if(!strcmp(name,"Weather"))return true;',
+                      ' return false;',
+                      '}',
+                      'static void installAnswers(Class cls) {',
+                      ' uint32_t kind=0;',
+                      ' for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {',
+                      '  SEL sel=sel_registerName(name);uint64_t value=0;',
+                      '  switch(kind) {',
+                      '  case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:',
+                      '   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}',
+                      '   // Extended-range 10-bit (XR10) framebuffers are withheld from the render server: this display chain presents 8-bit BGRX scanout only.',
+                      '   // The render server picks its wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver',
+                      '   // could not show it (int-089: the swap\'s surface was \'&w4a\', 8 bytes per pixel, and every swap was refused). Offscreen Metal clients',
+                      '   // that require CAMetalLayer XR10 formats (Poster extensions and Weather\'s NUNIAstronomyVistaView) are explicitly allowed.',
+                      '   if(!strcmp(name,"supportsExtendedXR10Formats"))value=allowExtendedXr10Client()?1:0;',
+                  ]),
+              ),
+          ]
+
+          for idx, (old, new) in enumerate(fe_patches, 1):
+              count = src.count(old)
+              assert count == 1, f'AdrenoMetal Weather v2 patch {idx} matched {count} times (expected 1)'
+              src = src.replace(old, new, 1)
+
+          fe.write_text(src)
+          print('Successfully patched AdrenoMetal NativeBridgeMetalFrontend.mm (v2)')
+
+          rrm_patch = Path('UniXNU/drivers/AdrenoMetal/bridge/patches/0097-reflection-rasterization-rate-map-data.patch')
+          rrm_patch.write_text('\n'.join([
+              'diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs',
+              '--- a/crates/metal2vulkan/src/reflection/derive.rs',
+              '+++ b/crates/metal2vulkan/src/reflection/derive.rs',
+              '@@ -479,6 +479,12 @@',
+              '             )),',
+              '             None => {',
+              '                 let name = self.type_name(arg, ty)?;',
+              '+                if name == "metal::rasterization_rate_map_data" {',
+              '+                    return Ok((',
+              '+                        DataType::Struct,',
+              '+                        TypeDetail::Struct(StructType::new(Vec::new())),',
+              '+                    ));',
+              '+                }',
+              '                 let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;',
+              '                 Ok((dt, TypeDetail::Plain))',
+              '             }',
+              '',
+          ]))
+          print('Wrote', rrm_patch)
+
+          bridge_py = Path('UniXNU/scripts/build-adreno-metal-bridge.py')
+          assert bridge_py.is_file(), f'Expected bridge build script missing at {bridge_py}'
+          bsrc = bridge_py.read_text()
+          b_old = "    '0096-consumer-worker-start.patch',\n]]"
+          b_new = "    '0096-consumer-worker-start.patch',\n    '0097-reflection-rasterization-rate-map-data.patch',\n]]"
+          assert bsrc.count(b_old) == 1, f'PATCHES tail matched {bsrc.count(b_old)} times'
+          bridge_py.write_text(bsrc.replace(b_old, b_new, 1))
+          print('Registered 0097-reflection-rasterization-rate-map-data.patch in build-adreno-metal-bridge.py')
+          PYTHON
       - name: Refresh pinned translator checkout
         run: |
           python3 - <<'PYTHON'
@@ -304,118 +589,6 @@ jobs:
 
           bs.write_text(b_src)
           print('Successfully patched Ath12kWifi for 802.1X EAP and wpa_cli')
-          PYTHON
-      - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10)
-        run: |
-          python3 - <<'PYTHON'
-          from pathlib import Path
-
-          fe = Path('UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm')
-          assert fe.is_file(), f'Expected AdrenoMetal frontend missing at {fe}'
-          src = fe.read_text()
-
-          patches = [
-              (
-                  '\n'.join([
-                      '@interface NBFunctionConstant : NSObject',
-                      '@property(nonatomic,copy) NSString *name;',
-                      '@property(nonatomic) MTLDataType type;',
-                      '@property(nonatomic) NSUInteger index;',
-                      '@property(nonatomic,getter=isRequired) BOOL required;',
-                      '@end',
-                      '@implementation NBFunctionConstant',
-                      '@end',
-                  ]),
-                  '\n'.join([
-                      '@interface NBFunctionConstant : NSObject',
-                      '@property(nonatomic,copy) NSString *name;',
-                      '@property(nonatomic) MTLDataType type;',
-                      '@property(nonatomic) NSUInteger index;',
-                      '@property(nonatomic) BOOL required;',
-                      '- (BOOL)isRequired;',
-                      '@end',
-                      '@implementation NBFunctionConstant',
-                      '- (BOOL)isRequired {return _required;}',
-                      '@end',
-                  ]),
-              ),
-              (
-                  'struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};',
-                  '\n'.join([
-                      'static bool isXr10PixelFormat(uint64_t format) {',
-                      ' return format==552 || format==553 || format==554 || format==555;',
-                      '}',
-                      'struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};',
-                  ]),
-              ),
-              (
-                  ' NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);',
-                  '\n'.join([
-                      ' NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);',
-                      ' if(!handle) {',
-                      '  bool clearedXr10Blend=false;',
-                      '  for(unsigned i=0;i<8;i++) {',
-                      '   if(isXr10PixelFormat(p->colors[i].format) && p->colors[i].blending) {',
-                      '    p->colors[i].blending=0;',
-                      '    clearedXr10Blend=true;',
-                      '   }',
-                      '  }',
-                      '  if(clearedXr10Blend) {',
-                      '   handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);',
-                      '   if(handle) {',
-                      '    static std::atomic<int> xr10BlendTold{0};',
-                      '    if(xr10BlendTold.fetch_add(1)<16)NBLOG(@"native-metal: XR10 blended render pipeline fallback (blending disabled for fmt %llu, frag %@)",',
-                      '                                            (unsigned long long)p->colors[0].format,d.fragmentFunction.name);',
-                      '   }',
-                      '  }',
-                      ' }',
-                  ]),
-              ),
-              (
-                  '\n'.join([
-                      'static void installAnswers(Class cls) {',
-                      ' uint32_t kind=0;',
-                      ' for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {',
-                      '  SEL sel=sel_registerName(name);uint64_t value=0;',
-                      '  switch(kind) {',
-                      '  case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:',
-                      '   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}',
-                      '   // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its',
-                      '   // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the',
-                      '   // swap\'s surface was \'&w4a\', 8 bytes per pixel, and every swap was refused).',
-                      '   if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;',
-                  ]),
-                  '\n'.join([
-                      'static bool allowExtendedXr10Client() {',
-                      ' const char *name=getprogname();',
-                      ' if(!name || nativeIsRenderServer())return false;',
-                      ' if(strstr(name,"Poster") && strcmp(name,"PosterBoard"))return true;',
-                      ' if(!strcmp(name,"Weather"))return true;',
-                      ' return false;',
-                      '}',
-                      'static void installAnswers(Class cls) {',
-                      ' uint32_t kind=0;',
-                      ' for(size_t i=0;const char *name=nmb_device_answer_selector(i,&kind);i++) {',
-                      '  SEL sel=sel_registerName(name);uint64_t value=0;',
-                      '  switch(kind) {',
-                      '  case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:',
-                      '   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}',
-                      '   // Extended-range 10-bit (XR10) framebuffers are withheld from the render server: this display chain presents 8-bit BGRX scanout only.',
-                      '   // The render server picks its wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver',
-                      '   // could not show it (int-089: the swap\'s surface was \'&w4a\', 8 bytes per pixel, and every swap was refused). Offscreen Metal clients',
-                      '   // that require CAMetalLayer XR10 formats (Poster extensions and Weather\'s NUNIAstronomyVistaView) are explicitly allowed.',
-                      '   if(!strcmp(name,"supportsExtendedXR10Formats"))value=allowExtendedXr10Client()?1:0;',
-                  ]),
-              ),
-          ]
-
-          for idx, (old, new) in enumerate(patches, 1):
-              count = src.count(old)
-              assert count == 1, f'AdrenoMetal Weather patch {idx} matched {count} times (expected 1)'
-              src = src.replace(old, new, 1)
-
-          fe.write_text(src)
-          print('Successfully patched AdrenoMetal NativeBridgeMetalFrontend.mm for Weather.app')
           PYTHON
       - name: Prepare installation
         working-directory: UniXNU
