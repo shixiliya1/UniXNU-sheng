@@ -79,13 +79,34 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     for (uint32_t i = 0; i < q->remote_count; ++i) {
         if (q->remote[i].node != node || q->remote[i].port != port) continue;
         if (add) {q->remote[i].service = service; q->remote[i].instance = instance; return;}
-        q->remote[i] = q->remote[--q->remote_count];
+        const uint32_t next = q->remote_count - 1;
+        q->remote[i] = q->remote[next];
+        __atomic_store_n(&q->remote_count, next, __ATOMIC_RELEASE);
         return;
     }
-    if (!add || q->remote_count == QCOM_QRTR_MAX_REMOTE) return;
-    q->remote[q->remote_count].service = service; q->remote[q->remote_count].instance = instance;
-    q->remote[q->remote_count].node = node; q->remote[q->remote_count].port = port;
-    q->remote_count++;
+    if (!add) return;
+    if (q->remote_count == QCOM_QRTR_MAX_REMOTE) {q->remote_overflow++; return;}
+    const uint32_t idx = q->remote_count;
+    q->remote[idx].service = service; q->remote[idx].instance = instance;
+    q->remote[idx].node = node; q->remote[idx].port = port;
+    __atomic_store_n(&q->remote_count, idx + 1, __ATOMIC_RELEASE);
+}
+
+static void remote_lookup(QcomQrtr *q, const uint8_t *w)
+{
+    const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);
+    q->lookup_total++;
+    if (!service && !instance && !node && !port) return;
+    for (uint32_t i = 0; i < q->lookup_count; ++i) {
+        if (q->lookups[i].service == service && q->lookups[i].instance == instance &&
+            q->lookups[i].node == node && q->lookups[i].port == port)
+            return;
+    }
+    if (q->lookup_count == QCOM_QRTR_MAX_LOOKUPS) return;
+    const uint32_t idx = q->lookup_count;
+    q->lookups[idx].service = service; q->lookups[idx].instance = instance;
+    q->lookups[idx].node = node; q->lookups[idx].port = port;
+    __atomic_store_n(&q->lookup_count, idx + 1, __ATOMIC_RELEASE);
 }
 
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
@@ -121,11 +142,21 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     case QCOM_QRTR_DEL_SERVER:
         if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
         break;
+    case QCOM_QRTR_NEW_LOOKUP:
+        if (size >= CTRL_BYTES) remote_lookup(q, data + 4);
+        break;
+    case QCOM_QRTR_DEL_LOOKUP:
+        q->del_lookups++;
+        break;
     case QCOM_QRTR_BYE:
-        q->remote_count = 0;
+        __atomic_store_n(&q->remote_count, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&q->lookup_count, 0, __ATOMIC_RELEASE);
+        q->lookup_total = 0;
+        q->del_lookups = 0;
+        q->remote_overflow = 0;
         q->hello_received = 0;
         break;
-    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service) */
+    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING */
         break;
     }
     return 0;

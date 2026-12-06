@@ -688,3 +688,38 @@ extern "C" void sheng_adsp_probe(void) {
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
 }
+
+extern "C" size_t sheng_adsp_unknown_channels(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    size_t i = 0;
+    while (i + 1 < capacity && i < sizeof gGlink.unknown_names) {
+        const char c = __atomic_load_n(&gGlink.unknown_names[i], __ATOMIC_RELAXED);
+        if (!c) break;
+        out[i++] = c;
+    }
+    out[i] = 0;
+    return i;
+}
+
+extern "C" size_t sheng_adsp_channels_text(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    uint32_t n = __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);
+    if (n > kClients) n = kClients;
+    size_t at = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (at) {
+            if (at + 1 >= capacity) break;
+            out[at++] = ' ';
+        }
+        for (size_t j = 0; j < QCOM_GLINK_NAME && gClients[i].name[j] && at + 1 < capacity; ++j)
+            out[at++] = gClients[i].name[j];
+        QcomGlinkChannel *const glink = __atomic_load_n(&gClients[i].glink, __ATOMIC_ACQUIRE);
+        const char state = (glink && __atomic_load_n(&glink->up, __ATOMIC_RELAXED)) ? '1' : '0';
+        if (at + 2 < capacity) {
+            out[at++] = '=';
+            out[at++] = state;
+        }
+    }
+    out[at] = 0;
+    return at;
+}

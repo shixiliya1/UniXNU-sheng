@@ -14,7 +14,8 @@ extern "C" {
 #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
 #define QCOM_QRTR_MAX_LOCAL 4u
-#define QCOM_QRTR_MAX_REMOTE 32u
+#define QCOM_QRTR_MAX_REMOTE 64u
+#define QCOM_QRTR_MAX_LOOKUPS 32u
 
 enum {
     QCOM_QRTR_DATA = 1, QCOM_QRTR_HELLO = 2, QCOM_QRTR_BYE = 3, QCOM_QRTR_NEW_SERVER = 4, QCOM_QRTR_DEL_SERVER = 5,
@@ -38,6 +39,8 @@ struct QcomQrtr {
     uint32_t local_count;
     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
     uint32_t remote_count;
+    struct {uint32_t service, instance, node, port;} lookups[QCOM_QRTR_MAX_LOOKUPS];
+    uint32_t lookup_count, lookup_total, del_lookups, remote_overflow;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
 };

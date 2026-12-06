@@ -108,9 +108,19 @@ static void router(void)
     CHECK(qcom_qrtr_receive(&q, p, n) == -1);
     wr32(p, 2);
     CHECK(qcom_qrtr_receive(&q, p, n) == -1 && q.rx_bad == 3);
-    /* bye forgets the remote's services and its hello */
+    /* lookups: recorded once, zero entry ignored, del_lookups counted, cleared by bye */
+    n = make_ctrl(p, QCOM_QRTR_NEW_LOOKUP, 5, 0x1000, 1, 5, 42); qcom_qrtr_receive(&q, p, n);
+    CHECK(q.lookup_total == 1 && q.lookup_count == 1 && q.lookups[0].service == 0x1000 && q.lookups[0].port == 42);
+    n = make_ctrl(p, QCOM_QRTR_NEW_LOOKUP, 5, 0x1000, 1, 5, 42); qcom_qrtr_receive(&q, p, n);
+    CHECK(q.lookup_total == 2 && q.lookup_count == 1);
+    n = make_ctrl(p, QCOM_QRTR_NEW_LOOKUP, 5, 0, 0, 0, 0); qcom_qrtr_receive(&q, p, n);
+    CHECK(q.lookup_total == 3 && q.lookup_count == 1);
+    n = make_ctrl(p, QCOM_QRTR_DEL_LOOKUP, 5, 0x1000, 1, 5, 42); qcom_qrtr_receive(&q, p, n);
+    CHECK(q.del_lookups == 1);
+    /* bye forgets the remote's services, lookups and its hello */
     n = make_ctrl(p, QCOM_QRTR_BYE, 5, 0, 0, 0, 0);
-    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && q.remote_count == 0 && !q.hello_received);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && q.remote_count == 0 && q.lookup_count == 0 && q.lookup_total == 0 &&
+          q.del_lookups == 0 && q.remote_overflow == 0 && !q.hello_received);
 }
 
 static const char *const audio[] = {"avs/audio", NULL};

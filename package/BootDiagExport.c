@@ -116,6 +116,69 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             "Read-only battery, charger and MiPPS auth telemetry");
 
+// Read-only ADSP, GLINK and QRTR service discovery telemetry (AdspProbe.cpp, ShengQrtr.c); reading never touches hardware or blocks.
+// Read with `sysctl -n kern.unixnu_qrtr_diag`.
+extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+extern char native_adsp_text[96] __attribute__((weak_import));
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
+extern size_t sheng_adsp_channels_text(char *, size_t) __attribute__((weak_import));
+extern size_t sheng_adsp_unknown_channels(char *, size_t) __attribute__((weak_import));
+extern size_t sheng_qrtr_diag_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  enum {kCap = 4096};
+  char *text = IOMallocData(kCap);
+  if (!text) return ENOMEM;
+  size_t at = 0;
+  if (&native_adsp_stats) {
+    const volatile int32_t *a = native_adsp_stats;
+    int n = snprintf(text + at, kCap - at,
+                     "adsp: st=%d err=%d irq=%d slave=%x items=%x qmp=%x rsc=%d fw_kb=%d ready_ms=%d rx=%d tx=%d ch=%x unk=%d scm=%x/%x votes=%x\n",
+                     a[0], a[1], a[2], (unsigned)a[3], (unsigned)a[4], (unsigned)a[5], a[6], a[7], a[8], a[9], a[10],
+                     (unsigned)a[11], a[12], (unsigned)a[13], (unsigned)a[14], (unsigned)a[15]);
+    if (n > 0) at += (size_t)n < kCap - at ? (size_t)n : kCap - at - 1;
+  }
+  if (&native_adsp_text && native_adsp_text[0]) {
+    int n = snprintf(text + at, kCap - at, "adsp-note: %.95s\n", native_adsp_text);
+    if (n > 0) at += (size_t)n < kCap - at ? (size_t)n : kCap - at - 1;
+  }
+  if (sheng_adsp_channels_text && kCap - at > 16) {
+    char ch[256];
+    const size_t len = sheng_adsp_channels_text(ch, sizeof ch);
+    if (len) {
+      int n = snprintf(text + at, kCap - at, "adsp-ch: %s\n", ch);
+      if (n > 0) at += (size_t)n < kCap - at ? (size_t)n : kCap - at - 1;
+    }
+  }
+  if (sheng_adsp_unknown_channels && kCap - at > 16) {
+    char unk[256];
+    const size_t len = sheng_adsp_unknown_channels(unk, sizeof unk);
+    if (len) {
+      int n = snprintf(text + at, kCap - at, "adsp-unk: %s\n", unk);
+      if (n > 0) at += (size_t)n < kCap - at ? (size_t)n : kCap - at - 1;
+    }
+  }
+  if (&native_qrtr_stats) {
+    const volatile int32_t *q = native_qrtr_stats;
+    int n = snprintf(text + at, kCap - at,
+                     "qrtr: st=%d in=%d data=%d bad=%d out=%d refused=%d loc=%d/%d node=%d svcs=%d up=%d down=%d unrouted=%d req=%x\n",
+                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], (unsigned)q[13]);
+    if (n > 0) at += (size_t)n < kCap - at ? (size_t)n : kCap - at - 1;
+  }
+  if (sheng_qrtr_diag_text && kCap - at > 1) {
+    at += sheng_qrtr_diag_text(text + at, kCap - at);
+  }
+  int error = ENOTSUP;
+  if (at) {
+    text[at] = 0;
+    error = SYSCTL_OUT(req, text, at + 1);
+  }
+  IOFreeData(text, kCap);
+  return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_qrtr_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_qrtr_diag, "A",
+            "Read-only ADSP, GLINK and QRTR service discovery telemetry");
+
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
 extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
