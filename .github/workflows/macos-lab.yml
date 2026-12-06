@@ -664,6 +664,49 @@ jobs:
           bs.write_text(b_src)
           print('Successfully patched Ath12kWifi for 802.1X EAP and wpa_cli')
           PYTHON
+      - name: Patch ShengNovatekTouch for thermal drift and tempered glass
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          h = Path('device/drivers/ShengNovatekTouch/NvtTouchCore.h')
+          c = Path('device/drivers/ShengNovatekTouch/NvtTouchCore.c')
+          assert h.is_file() and c.is_file(), f'Missing ShengNovatekTouch files: {h}, {c}'
+
+          h_src = h.read_text()
+          h_patches = [
+              ('#define NVT_NOISE_THRESHOLD 100', '#define NVT_NOISE_THRESHOLD 125'),
+              ('#define NVT_PEAK_THRESHOLD 220', '#define NVT_PEAK_THRESHOLD 270'),
+              ('#define NVT_DOWN_THRESHOLD 300', '#define NVT_DOWN_THRESHOLD 370'),
+              ('#define NVT_UP_THRESHOLD 220', '#define NVT_UP_THRESHOLD 260'),
+              ('#define NVT_MIN_ONSET_AREA 2', '#define NVT_MIN_ONSET_AREA 3'),
+              ('#define NVT_REFERENCE_RATE 32', '#define NVT_REFERENCE_RATE 16'),
+          ]
+          for old, new in h_patches:
+              count = h_src.count(old)
+              assert count == 1, f'NvtTouchCore.h patch {old!r} matched {count} times'
+              h_src = h_src.replace(old, new, 1)
+          h.write_text(h_src)
+
+          c_src = c.read_text()
+          c_patches = [
+              ('if (slot->age == 2) {', 'if (slot->age == 3) {'),
+              (
+                  'if (found[c].slot<0 || core->slots[found[c].slot].age<2) continue;   // report from the second frame on',
+                  'if (found[c].slot<0 || core->slots[found[c].slot].age<3) continue;   // report from the third frame on',
+              ),
+              (
+                  'if (!slot->active || !slot->missed || slot->age<2) continue;',
+                  'if (!slot->active || !slot->missed || slot->age<3) continue;',
+              ),
+          ]
+          for old, new in c_patches:
+              count = c_src.count(old)
+              assert count == 1, f'NvtTouchCore.c patch {old!r} matched {count} times'
+              c_src = c_src.replace(old, new, 1)
+          c.write_text(c_src)
+          print('Successfully patched ShengNovatekTouch NvtTouchCore.h and NvtTouchCore.c')
+          PYTHON
       - name: Prepare installation
         working-directory: UniXNU
         run: |

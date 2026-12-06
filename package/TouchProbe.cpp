@@ -893,6 +893,8 @@ static void touchThread(void *, wait_result_t) {
         bool staleDrained = false;
         bool staleRedozed = false;
         bool skipWait = false;
+        unsigned stuckFrames = 0;
+        int stuckAnchorX = 0, stuckAnchorY = 0;
         for (;;) {
             if (irqArmed && !skipWait) {
                 assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
@@ -970,6 +972,38 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_loop_step = 6;
                 const auto merges = s->core->merges;
                 const int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
+                int reported = n;
+                if (!gScriptedDown) {
+                    bool forceRecal = false;
+                    if (reported >= 6 || (reported > 0 && s->core->peak_overflows > native_touch_hold[12])) {
+                        forceRecal = true;
+                    } else if (reported > 0) {
+                        if (stuckFrames == 0) {
+                            stuckAnchorX = out[0].x;
+                            stuckAnchorY = out[0].y;
+                            stuckFrames = 1;
+                        } else {
+                            int dx = out[0].x - stuckAnchorX;
+                            int dy = out[0].y - stuckAnchorY;
+                            if (dx < 0) dx = -dx;
+                            if (dy < 0) dy = -dy;
+                            if (dx <= 350 && dy <= 350) {
+                                if (++stuckFrames >= 600) forceRecal = true;
+                            } else {
+                                stuckAnchorX = out[0].x;
+                                stuckAnchorY = out[0].y;
+                                stuckFrames = 1;
+                            }
+                        }
+                    } else {
+                        stuckFrames = 0;
+                    }
+                    if (forceRecal) {
+                        stuckFrames = 0;
+                        nvt_touch_reset(s->core);
+                        reported = 0;
+                    }
+                }
                 native_touch_jitter[0] = static_cast<uint32_t>(s->core->jitter_frames);
                 native_touch_jitter[1] = static_cast<uint32_t>(s->core->jitter_sum);
                 native_touch_jitter[2] = static_cast<uint32_t>(s->core->jitter_max);
@@ -985,21 +1019,21 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_hold[13] = static_cast<uint32_t>(s->core->reference_frames);
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
-                if (n > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false;}
-                if (n > 0 || (n == 0 && !gScriptedDown)) {
-                    native_touch_contacts = static_cast<uint32_t>(n);
-                    if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
+                if (reported > 0 || gScriptedDown) {lastContact = mach_absolute_time(); dozeAsked = false;}
+                if (reported > 0 || (reported == 0 && !gScriptedDown)) {
+                    native_touch_contacts = static_cast<uint32_t>(reported);
+                    if (reported > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
                     const auto reports = native_touch_hid_reports;
                     const auto begins = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[1] : 0;
                     const auto edges = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[2] : 0;
-                    publish(static_cast<unsigned>(n), out);
+                    publish(static_cast<unsigned>(reported), out);
                     if (pathTrace.lock) {
                         touch_trace_row frame = {};
                         frame.irq_us = touchUs(irq);
                         frame.read_us = touchUs(readTime);
                         frame.report_us = touchUs(mach_absolute_time());
                         frame.counter = counter;
-                        frame.count = n;
+                        frame.count = reported;
                         frame.merges = s->core->merges - merges;
                         frame.peer_distance = UINT16_MAX;
                         if (native_touch_hid_reports != reports && &native_hid_input_results) {
@@ -1027,9 +1061,14 @@ static void touchThread(void *, wait_result_t) {
                 if (dozeAsked) {
                     native_touch_doze[2] = native_touch_doze[2] + 1;
                 } else if (now - lastContact >= dozeAfter && !gScriptedDown) {
-                    dozeAsked = true;
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
-                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0) {
+                        dozeAsked = true;
+                    } else {
+                        dozeAsked = false;
+                        native_touch_doze[1] = native_touch_doze[1] + 1;
+                        lastContact = now;
+                    }
                 }
             } else if (consecutiveStale >= 16) {
                 // Bound a stuck high-rate GPIO 25 INT storm with unchanged frame counter: mask GPIO 25 across
@@ -1039,10 +1078,15 @@ static void touchThread(void *, wait_result_t) {
                 const uint64_t now = mach_absolute_time();
                 if (!staleRedozed && !gScriptedDown && now - lastContact >= dozeAfter) {
                     staleRedozed = true;
-                    dozeAsked = true;
                     native_touch_doze[0] = native_touch_doze[0] + 1;
                     native_touch_doze[2] = 0;
-                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0) {
+                        dozeAsked = true;
+                    } else {
+                        dozeAsked = false;
+                        native_touch_doze[1] = native_touch_doze[1] + 1;
+                        lastContact = now;
+                    }
                 }
                 IOSleep(consecutiveStale >= 32 ? 32 : 16);
                 seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);

@@ -56,7 +56,12 @@ constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x231
 constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+constexpr uint32_t kMinNits = 15, kMidNits = 140, kMaxNits = 500;
+constexpr uint32_t kMinLevel = 892;
+#else
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
+#endif
 constexpr uint32_t kMaxLevel = 2047, kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -334,7 +339,7 @@ class ShengBacklight : public IOService {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
         OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *currentMilli = OSNumber::withNumber((uint64_t)value * kMaxNits * 1000 / kMaxLevel, 32);
+        OSNumber *currentMilli = OSNumber::withNumber(milliNitsForLevel(value), 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
             milliNits->setObject("min", minMilli); milliNits->setObject("max", maxMilli); milliNits->setObject("value", currentMilli);
@@ -479,12 +484,48 @@ public:
         loop->runAction(&ShengBacklight::begin, this);
         return true;
     }
-    // Level for signed 16.16 nits, proportional as the LED current is; a lit panel never rounds down to off.
+    // KTZ8866 exponential mode (CFG1 bit3 = 0, confirmed on KTZ8866A/B):
+    // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
+    // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
+    static uint32_t milliNitsForLevel(uint32_t value) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (value == 0) return 0;
+        if (value <= kMinLevel) return kMinNits * 1000;
+        if (value >= kMaxLevel) return kMaxNits * 1000;
+        static constexpr uint64_t kExpBitQ24[11] = {
+            16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
+            20375295, 24745026, 36496897, 79394785, 375719779
+        };
+        uint64_t acc = 1ULL << 24;
+        for (unsigned bit = 0; bit < 11; ++bit) {
+            if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
+        }
+        const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
+        return milli < kMinNits * 1000 ? kMinNits * 1000 : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
+#else
+        return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
+#endif
+    }
+    // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (fixed <= 0) return 0;
+        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
+        if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
+        const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
+        uint32_t low = kMinLevel, high = kMaxLevel;
+        while (low < high) {
+            const uint32_t middle = low + (high - low + 1) / 2;
+            if (milliNitsForLevel(middle) <= targetMilli) low = middle;
+            else high = middle - 1;
+        }
+        return low;
+#else
         if (fixed <= 0) return 0;
         const uint64_t scale = (uint64_t)kMaxNits << 16;
         const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
         return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
+#endif
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
