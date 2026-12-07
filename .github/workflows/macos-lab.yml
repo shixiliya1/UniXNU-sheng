@@ -34,7 +34,15 @@ on:
       root_storage:
         description: Build the userdata root image
         type: boolean
+        default: false
+      boot_only:
+        description: Only stage boot.img, data.dbr, and manifest (skip payload.img and kernel.macho)
+        type: boolean
         default: true
+      save_caches:
+        description: Force re-uploading build/kernel caches even when restored from cache
+        type: boolean
+        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -722,7 +730,7 @@ jobs:
         working-directory: device
         run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
       - name: Publish shader inventory
-        if: always()
+        if: always() && (!inputs.boot_only || inputs.root_storage)
         uses: actions/upload-artifact@v4
         with:
           name: shader-inventory
@@ -749,12 +757,16 @@ jobs:
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          BOOT_ONLY: ${{ inputs.boot_only }}
         run: |
           mkdir artifacts
           target=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
-          cp "$target/boot/boot.img" "$target/payload/payload.img" "$target/kernel/kernel.macho" "$target/package.manifest.json" artifacts/
+          cp "$target/boot/boot.img" "$target/package.manifest.json" artifacts/
           cp "$target/runtime/data.dbr" artifacts/
-          cp "$target/tree/build/prime-list.txt" "$target/tree/build/prime-list.json" artifacts/
+          if [ "$BOOT_ONLY" != true ] || [ "$BUILD_ROOT_STORAGE" = true ]; then
+            cp "$target/payload/payload.img" "$target/kernel/kernel.macho" artifacts/
+            cp "$target/tree/build/prime-list.txt" "$target/tree/build/prime-list.json" artifacts/
+          fi
           if [ "$BUILD_ROOT_STORAGE" = true ]; then
             cp "$target/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$target/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
@@ -763,7 +775,7 @@ jobs:
         with:
           name: sheng-macos-27
           path: artifacts/
-          compression-level: 0
+          compression-level: 1
           retention-days: 1
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -777,7 +789,7 @@ jobs:
             UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
           retention-days: 1
       - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-images.outcome == 'success' && (inputs.save_caches || steps.build-cache.outputs.cache-matched-key == '')
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
@@ -792,7 +804,7 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
       - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-images.outcome == 'success' && (inputs.save_caches || steps.kernel-cache.outputs.cache-matched-key == '')
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
