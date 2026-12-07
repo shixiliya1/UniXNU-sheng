@@ -519,7 +519,24 @@ jobs:
           PYTHON
       - name: Install build tools
         run: |
-          brew install --formula dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd
+          python3 - <<'PYTHON'
+          import hashlib, os, platform, tarfile, urllib.request
+          from pathlib import Path
+          arch, sha = ('arm64', 'e76b354d99a2d2456dfb57e3f9ba4d377ecbf46c71801444957998816c0c15be') if platform.machine() == 'arm64' else ('x86_64', 'b0cdc1fb9ab14352a885faa859013882fbf07e9c0c7d61ec9eccb1ec5e086349')
+          url = f'https://github.com/blacktop/ipsw/releases/download/v3.1.759/ipsw_3.1.759_macOS_{arch}_extras.tar.gz'
+          tgz = Path('/tmp/ipsw.tar.gz')
+          urllib.request.urlretrieve(url, tgz)
+          got = hashlib.sha256(tgz.read_bytes()).hexdigest()
+          assert got == sha, f'ipsw sha256 mismatch: {got} != {sha}'
+          dst = Path('/opt/homebrew/bin/ipsw')
+          with tarfile.open(tgz, 'r:gz') as tf:
+              member = next(m for m in tf.getmembers() if Path(m.name).name == 'ipsw')
+              dst.write_bytes(tf.extractfile(member).read())
+          os.chmod(dst, 0o755)
+          tgz.unlink()
+          PYTHON
+          ipsw version
           {
             echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/bison/bin"
