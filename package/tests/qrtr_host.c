@@ -69,8 +69,9 @@ static void router(void)
     const uint8_t *a = w.packet[1];
     CHECK(rd32(a + 4) == QCOM_QRTR_NEW_SERVER && rd32(a + 24) == 5 && rd32(a + 28) == QCOM_QRTR_PORT_CTRL && rd32(a + 20) == 20);
     CHECK(rd32(a + 32) == QCOM_QRTR_NEW_SERVER && rd32(a + 36) == 0x40 && rd32(a + 40) == 0x101 && rd32(a + 44) == 1 && rd32(a + 48) == 1);
-    /* a service added later is announced at once */
+    /* a service added later is announced at once; a client-only port (service 0) is not */
     CHECK(qcom_qrtr_add_service(&q, 0x99, 1, 2, on_data, NULL) == 0 && w.count == 3 && rd32(w.packet[2] + 36) == 0x99);
+    CHECK(qcom_qrtr_add_service(&q, 0, 0, 3, on_data, NULL) == 0 && w.count == 3);
 
     /* the remote's services: added, updated, removed, and the empty end-of-listing record ignored */
     n = make_ctrl(p, QCOM_QRTR_NEW_SERVER, 5, 0x42, 0x4a01, 5, 33); qcom_qrtr_receive(&q, p, n);
@@ -86,12 +87,14 @@ static void router(void)
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 1 && got.port == 1 && got.node == 5 && got.from == 77 && got.length == 5);
     CHECK(!memcmp(got.data, msg, 5) && w.count == 4 && q.resumes_sent == 1);
     const uint8_t *r = w.packet[3];
-    CHECK(rd32(r + 4) == QCOM_QRTR_RESUME_TX && rd32(r + 32) == QCOM_QRTR_RESUME_TX && rd32(r + 36) == 5 && rd32(r + 40) == 77);
-    /* without confirm_rx no answer; data to a port nobody has is counted */
+    CHECK(rd32(r + 4) == QCOM_QRTR_RESUME_TX && rd32(r + 32) == QCOM_QRTR_RESUME_TX && rd32(r + 36) == 1 && rd32(r + 40) == 1);
+    /* without confirm_rx no answer; client-only port receives data; data to a port nobody has is counted */
     n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 2, msg, 3);
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && got.length == 3 && w.count == 4);
+    n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 3, msg, 4);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 3 && got.port == 3 && got.length == 4 && w.count == 4);
     n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 9, msg, 3);
-    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && q.rx_unrouted == 1);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 3 && q.rx_unrouted == 1);
 
     /* our data: padded to four bytes, size the unpadded length */
     CHECK(qcom_qrtr_send_data(&q, 1, 5, 77, msg, 5) == 0 && w.length[4] == 40);

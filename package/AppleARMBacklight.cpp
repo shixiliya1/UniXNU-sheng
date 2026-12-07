@@ -28,6 +28,7 @@
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
 #include "LidClamshell.h"
+#include "ShengAls.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -45,6 +46,10 @@ extern "C" {volatile int32_t native_backlight_request[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern "C" {
+volatile uint32_t native_autobrightness_enabled = 1;
+volatile int32_t native_als_bl_stats[6];
+}
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -82,6 +87,8 @@ volatile uint32_t gWaking, gWakeFrames;
 volatile uint64_t gWakeAt;
 // The wake timer of the running service, armed by the has-powered-on notification.
 IOTimerEventSource *volatile gWakeTimer;
+volatile uint32_t gAlsMilliLux, gAlsSeq;
+IOTimerEventSource *volatile gAlsTimer;
 uint32_t shownFrames(bool &counted) {
     counted = &native_legacy_swapstat != nullptr;
     return counted ? native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10] : 0;
@@ -128,11 +135,14 @@ class ShengBacklight : public IOService {
     struct Engine {GeniI2c bus; Step step; bool started, usable; uint8_t lsb; int32_t written; uint32_t sending; uint64_t deadline;};
     Engine engine[2] = {};
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
+    IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr, *alsTimer = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
     uint64_t start = 0, period = 0;
-    bool irqMode = false, published = false;
+    uint32_t alsSeenSeq = 0, alsLastCurveNits = 0, alsPendingNits = 0;
+    int32_t alsManualBiasNits = 0;
+    uint64_t alsPendingSince = 0;
+    bool irqMode = false, published = false, alsHasSample = false, alsInitialized = false, alsPendingActive = false;
 
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
@@ -234,7 +244,95 @@ class ShengBacklight : public IOService {
         if (!self) return;
         native_backlight_request[2] = native_backlight_request[2] + 1;
         const uint64_t request = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
-        if (request >> 63) {native_backlight_request[3] = native_backlight_request[3] + 1; self->beginFade((uint32_t)(request >> 16) & 0xffff, (uint32_t)request & 0xffff);}
+        if (request >> 63) {
+            native_backlight_request[3] = native_backlight_request[3] + 1;
+            const uint32_t goal = (uint32_t)(request >> 16) & 0xffffu;
+            const uint32_t ms = (uint32_t)request & 0xffffu;
+            self->alsPendingActive = false;
+            if (goal > 0u && self->alsHasSample && __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) != 0u) {
+                const uint32_t userNits = (milliNitsForLevel(goal) + 500u) / 1000u;
+                int32_t bias = (int32_t)userNits - (int32_t)self->alsLastCurveNits;
+                if (bias < -250) bias = -250;
+                if (bias > 250) bias = 250;
+                self->alsManualBiasNits = bias;
+                self->alsInitialized = true;
+                native_als_bl_stats[1] = bias;
+                native_als_bl_stats[4] = native_als_bl_stats[4] + 1;
+            }
+            self->beginFade(goal, ms);
+        }
+    }
+    void alsTick() {
+        const uint32_t seq = __atomic_load_n(&gAlsSeq, __ATOMIC_ACQUIRE);
+        if (seq != alsSeenSeq) {
+            alsSeenSeq = seq;
+            const uint32_t mlux = __atomic_load_n(&gAlsMilliLux, __ATOMIC_RELAXED);
+            alsLastCurveNits = sheng_als_nits_for_millilux(mlux);
+            alsHasSample = true;
+            native_als_bl_stats[0] = (int32_t)alsLastCurveNits;
+            native_als_bl_stats[5] = (int32_t)(mlux > 200000000u ? 200000000u : mlux);
+        }
+        const bool asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0;
+        if (!alsHasSample || asleep) { alsPendingActive = false; return; }
+        if (!published ||
+            __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) == 0u ||
+            __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u ||
+            level == 0u || to == 0u) {
+            alsPendingActive = false;
+            if (alsTimer) alsTimer->setTimeoutMS(1000);
+            return;
+        }
+        int32_t desired = (int32_t)alsLastCurveNits + alsManualBiasNits;
+        if (desired < (int32_t)kMinNits) desired = (int32_t)kMinNits;
+        if (desired > (int32_t)kMaxNits) desired = (int32_t)kMaxNits;
+        const uint32_t desiredNits = (uint32_t)desired;
+        const uint32_t curNits = (milliNitsForLevel(to ? to : level) + 500u) / 1000u;
+        const uint32_t diff = desiredNits > curNits ? desiredNits - curNits : curNits - desiredNits;
+        const uint32_t pct12 = (curNits * 12u) / 100u;
+        const uint32_t thresh = pct12 < 12u ? 12u : pct12;
+
+        if (!alsInitialized) {
+            alsInitialized = true;
+            alsPendingActive = false;
+            if (diff >= 6u) {
+                const uint32_t goal = levelForNits((int32_t)(desiredNits << 16));
+                beginFade(goal, 1000u);
+                publish(goal);
+                native_als_bl_stats[2] = (int32_t)desiredNits;
+                native_als_bl_stats[3] = native_als_bl_stats[3] + 1;
+            }
+            return;
+        }
+        if (diff < thresh) {
+            alsPendingActive = false;
+            return;
+        }
+        const bool brightening = desiredNits > curNits;
+        const uint64_t t = now();
+        if (!alsPendingActive || ((alsPendingNits > curNits) != brightening)) {
+            alsPendingActive = true;
+            alsPendingNits = desiredNits;
+            alsPendingSince = t;
+            if (alsTimer) alsTimer->setTimeoutMS(250);
+            return;
+        }
+        alsPendingNits = desiredNits;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(t - alsPendingSince, &ns);
+        const uint64_t waitMs = brightening ? 1200ull : 3000ull;
+        if (ns / NSEC_PER_MSEC < waitMs) {
+            if (alsTimer) alsTimer->setTimeoutMS(250);
+            return;
+        }
+        alsPendingActive = false;
+        const uint32_t goal = levelForNits((int32_t)(desiredNits << 16));
+        beginFade(goal, 1200u);
+        publish(goal);
+        native_als_bl_stats[2] = (int32_t)desiredNits;
+        native_als_bl_stats[3] = native_als_bl_stats[3] + 1;
+    }
+    static void alsFired(OSObject *owner, IOTimerEventSource *) {
+        if (ShengBacklight *self = static_cast<ShengBacklight *>(owner)) self->alsTick();
     }
     static void tickFired(OSObject *owner, IOTimerEventSource *) {
         if (ShengBacklight *self = static_cast<ShengBacklight *>(owner)) self->service();
@@ -260,6 +358,11 @@ class ShengBacklight : public IOService {
         IOLog("sheng backlight: panel back to its level %llu ms after the wake, %u frames shown%s\n", ms, frames - gWakeFrames,
               counted ? "" : " (no frame count)");
         if (self->published) self->setLevel(self->level);
+        self->alsManualBiasNits = 0;
+        self->alsInitialized = false;
+        self->alsPendingActive = false;
+        native_als_bl_stats[1] = 0;
+        if (self->alsTimer) self->alsTimer->setTimeoutMS(300);
     }
     // Attaching the two lines, retried while the GIC driver is not up yet; the engines keep working by polling meanwhile.
     static void attachFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -450,6 +553,7 @@ class ShengBacklight : public IOService {
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
+        if (alsTimer) alsTimer->setTimeoutMS(500);
     }
 public:
     bool startBacklight(const bool usable[2]) {
@@ -461,11 +565,13 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &ShengBacklight::requestFired);
         lid = IOTimerEventSource::timerEventSource(this, &ShengBacklight::lidFired);
         wake = IOTimerEventSource::timerEventSource(this, &ShengBacklight::wakeFired);
-        if (!loop || !fade || !tick || !attachTimer || !inbox || !request || !lid || !wake) return false;
+        alsTimer = IOTimerEventSource::timerEventSource(this, &ShengBacklight::alsFired);
+        if (!loop || !fade || !tick || !attachTimer || !inbox || !request || !lid || !wake || !alsTimer) return false;
         if (loop->addEventSource(fade) || loop->addEventSource(tick) || loop->addEventSource(attachTimer) || loop->addEventSource(inbox) ||
-            loop->addEventSource(request) || loop->addEventSource(lid) || loop->addEventSource(wake)) return false;
+            loop->addEventSource(request) || loop->addEventSource(lid) || loop->addEventSource(wake) || loop->addEventSource(alsTimer)) return false;
         gLidTimer = lid;
         gWakeTimer = wake;
+        __atomic_store_n(&gAlsTimer, alsTimer, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
@@ -582,9 +688,19 @@ extern "C" void sheng_backlight_lid(bool closed) {
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
 }
 
+// Delivered from ADSP QRTR callback thread (ShengAls.c); never blocks.
+extern "C" void sheng_backlight_als_sample(uint32_t milli_lux) {
+    __atomic_store_n(&gAlsMilliLux, milli_lux, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gAlsSeq, 1u, __ATOMIC_RELEASE);
+    if (IOTimerEventSource *timer = __atomic_load_n(&gAlsTimer, __ATOMIC_ACQUIRE)) timer->setTimeoutUS(1);
+}
+
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).
 // The service starts with the engines' level reads in flight and publishes itself when they are answered.
 extern "C" void sheng_backlight_start(void) {
+    uint32_t als = 1;
+    PE_parse_boot_argn("als", &als, sizeof als);
+    __atomic_store_n(&native_autobrightness_enabled, als ? 1u : 0u, __ATOMIC_RELEASE);
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;
     wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);

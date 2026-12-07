@@ -125,6 +125,9 @@ extern size_t sheng_adsp_channels_text(char *, size_t) __attribute__((weak_impor
 extern size_t sheng_adsp_unknown_channels(char *, size_t) __attribute__((weak_import));
 extern size_t sheng_qrtr_diag_text(char *, size_t) __attribute__((weak_import));
 extern size_t sheng_fastrpc_diag_text(char *, size_t) __attribute__((weak_import));
+extern size_t sheng_als_diag_text(char *, size_t) __attribute__((weak_import));
+extern volatile uint32_t native_autobrightness_enabled __attribute__((weak_import));
+extern volatile int32_t native_als_bl_stats[6] __attribute__((weak_import));
 static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   enum {kCap = 4096};
@@ -172,6 +175,9 @@ static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
   if (sheng_fastrpc_diag_text && kCap - at > 1) {
     at += sheng_fastrpc_diag_text(text + at, kCap - at);
   }
+  if (sheng_als_diag_text && kCap - at > 1) {
+    at += sheng_als_diag_text(text + at, kCap - at);
+  }
   int error = ENOTSUP;
   if (at) {
     text[at] = 0;
@@ -182,6 +188,42 @@ static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_qrtr_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_qrtr_diag, "A",
             "Read-only ADSP, GLINK and QRTR service discovery telemetry");
+
+static int unixnu_als SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[512];
+  size_t at = 0;
+  if (sheng_als_diag_text) {
+    at += sheng_als_diag_text(text, sizeof text);
+  }
+  if (&native_als_bl_stats && at + 16 < sizeof text) {
+    const volatile int32_t *b = native_als_bl_stats;
+    const uint32_t en = &native_autobrightness_enabled
+                            ? (__atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) ? 1u : 0u)
+                            : 0u;
+    int n = snprintf(text + at, sizeof text - at,
+                     "als-bl: auto=%u curve=%d bias=%d target=%d applied=%d manual=%d mlux=%d\n",
+                     en, b[0], b[1], b[2], b[3], b[4], b[5]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als, "A",
+            "Read-only ambient light sensor (0x190) and auto-brightness telemetry");
+
+static int unixnu_autobrightness SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_autobrightness_enabled) return ENOTSUP;
+  int val = __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) ? 1 : 0;
+  int error = sysctl_handle_int(oidp, &val, 0, req);
+  if (error || !req->newptr) return error;
+  __atomic_store_n(&native_autobrightness_enabled, val ? 1u : 0u, __ATOMIC_RELEASE);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_autobrightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_autobrightness, "I", "Enable (1) or disable (0) ADSP ambient light auto-brightness");
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
