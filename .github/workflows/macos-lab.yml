@@ -44,7 +44,7 @@ on:
         type: boolean
         default: false
       runner:
-        description: GitHub Actions macOS runner label (macos-26 or macos-15)
+        description: GitHub Actions macOS runner label (macos-26 or macos-26-intel)
         type: string
         default: macos-26
       export_build_inputs:
@@ -74,7 +74,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
-      DEVELOPER_DIR: ${{ inputs.runner == 'macos-15' && '/Applications/Xcode_26.3.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
@@ -132,13 +132,22 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
-      - name: Adapt cached Meson and Xcode path for macos-15
-        if: inputs.runner == 'macos-15'
+      - name: Prepare macos-26-intel environment
+        if: runner.arch == 'X64'
         run: |
-          if [ ! -e /Applications/Xcode_26.6.app ] && [ -d /Applications/Xcode_26.3.app ]; then
-            sudo ln -s /Applications/Xcode_26.3.app /Applications/Xcode_26.6.app
+          df -h /
+          for x in /Applications/Xcode_*.app; do
+            case "$x" in
+              /Applications/Xcode_26.6.app|/Applications/Xcode_26.6.0.app) ;;
+              *) [ -d "$x" ] && [ ! -L "$x" ] && sudo rm -rf "$x" ;;
+            esac
+          done
+          if [ ! -e /opt/homebrew ] && [ -d /usr/local ]; then
+            sudo mkdir -p /opt
+            sudo ln -s /usr/local /opt/homebrew
           fi
           rm -rf UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+          df -h /
       - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10 carrier + VFX Reflection)
         run: |
           python3 - <<'PYTHON'
@@ -539,10 +548,11 @@ jobs:
         id: kernel-sdk
         run: |
           python3 - <<'PYTHON'
-          import hashlib, os, subprocess
+          import hashlib, os, platform, subprocess
           from pathlib import Path
           version = subprocess.check_output(['xcodebuild', '-version']) + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
-          key = 'sheng-macos27-kernel-v1-' + hashlib.sha256(version).hexdigest()[:16]
+          prefix = 'sheng-macos27-kernel-v1-' if platform.machine() == 'arm64' else 'sheng-macos27-kernel-v1-x64-'
+          key = prefix + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
