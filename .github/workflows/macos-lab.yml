@@ -538,9 +538,12 @@ jobs:
           PYTHON
           ipsw version
           {
+            echo "/opt/homebrew/opt/rustup/bin"
             echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/bison/bin"
+            echo "/opt/homebrew/opt/unifdef/bin"
           } >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
           python3 - <<'PYTHON'
           from pathlib import Path
           toolchain = Path('uefi-toolchain').resolve()
@@ -552,6 +555,7 @@ jobs:
               output.write('CLANG_BIN=' + str(toolchain) + '/\n')
           PYTHON
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
       - name: Identify kernel SDK cache
