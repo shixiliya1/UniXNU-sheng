@@ -132,6 +132,13 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
+      - name: Adapt cached Meson and Xcode path for macos-15
+        if: inputs.runner == 'macos-15'
+        run: |
+          if [ ! -e /Applications/Xcode_26.6.app ] && [ -d /Applications/Xcode_26.3.app ]; then
+            sudo ln -s /Applications/Xcode_26.3.app /Applications/Xcode_26.6.app
+          fi
+          rm -rf UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
       - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10 carrier + VFX Reflection)
         run: |
           python3 - <<'PYTHON'
