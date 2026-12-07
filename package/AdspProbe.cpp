@@ -32,6 +32,7 @@ extern "C" {
 #include "ShengAdsp.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 void sheng_qrtr_start(void);
+void sheng_sensors_start(void) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 }
@@ -57,7 +58,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480,
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
-constexpr unsigned kClients = 4, kQueue = 8;
+constexpr unsigned kClients = 6, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
@@ -683,7 +684,10 @@ extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
-    if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
+    if (gClientLock && mode >= 2) {
+        sheng_qrtr_start();  // the router link registers before the DSP can open it
+        if (sheng_sensors_start) sheng_sensors_start();
+    }
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);

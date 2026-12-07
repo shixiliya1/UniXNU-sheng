@@ -124,6 +124,7 @@ extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern size_t sheng_adsp_channels_text(char *, size_t) __attribute__((weak_import));
 extern size_t sheng_adsp_unknown_channels(char *, size_t) __attribute__((weak_import));
 extern size_t sheng_qrtr_diag_text(char *, size_t) __attribute__((weak_import));
+extern size_t sheng_fastrpc_diag_text(char *, size_t) __attribute__((weak_import));
 static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   enum {kCap = 4096};
@@ -167,6 +168,9 @@ static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
   }
   if (sheng_qrtr_diag_text && kCap - at > 1) {
     at += sheng_qrtr_diag_text(text + at, kCap - at);
+  }
+  if (sheng_fastrpc_diag_text && kCap - at > 1) {
+    at += sheng_fastrpc_diag_text(text + at, kCap - at);
   }
   int error = ENOTSUP;
   if (at) {
