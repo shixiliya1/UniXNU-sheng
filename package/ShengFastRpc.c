@@ -49,6 +49,14 @@ static int fr_strncmp(const char *a, const char *b, size_t n) {
     }
     return 0;
 }
+static int fr_contains(const char *hay, const char *needle) {
+    const size_t nlen = fr_strlen(needle);
+    if (!nlen) return 1;
+    for (size_t i = 0; hay[i]; ++i) {
+        if (!fr_strncmp(hay + i, needle, nlen)) return 1;
+    }
+    return 0;
+}
 
 static uint32_t align_up32(uint32_t v, uint32_t a) { return (v + (a - 1u)) & ~(a - 1u); }
 
@@ -247,7 +255,7 @@ static void fs_add_entry(ShengSensorsFs *fs, const char *raw_path, const uint8_t
     if (fs->count >= SHENG_FS_MAX_ENTRIES) return;
     char norm[SHENG_FS_PATH_CAP];
     fs_normalize(raw_path, norm, sizeof norm);
-    if (!norm[0]) return;
+    if (!norm[0] || fr_contains(norm, "qsh_ble")) return;
     for (uint32_t i = 0; i < fs->count; ++i) {
         if (!fr_strcmp(fs->entries[i].path, norm)) return;
     }
