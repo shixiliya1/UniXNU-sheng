@@ -72,6 +72,22 @@ static void fs_log(ShengSensorsFs *fs, const char *tag, const char *arg, uint32_
         fs->log_len += n;
         fs->log[fs->log_len] = 0;
     }
+    if (n + 1u < SHENG_FS_TAIL_CAP) {
+        if (fs->tail_len + n >= SHENG_FS_TAIL_CAP) {
+            uint32_t drop = (fs->tail_len + n) - (SHENG_FS_TAIL_CAP - 1u);
+            while (drop < fs->tail_len && fs->tail_log[drop - 1u] != ';') ++drop;
+            if (drop >= fs->tail_len) {
+                fs->tail_len = 0;
+            } else {
+                const uint32_t keep = fs->tail_len - drop;
+                for (uint32_t i = 0; i < keep; ++i) fs->tail_log[i] = fs->tail_log[drop + i];
+                fs->tail_len = keep;
+            }
+        }
+        fr_memcpy(fs->tail_log + fs->tail_len, tmp, n);
+        fs->tail_len += n;
+        fs->tail_log[fs->tail_len] = 0;
+    }
 }
 
 int fastrpc_pack_invoke(uint8_t *dma_va, uint32_t dma_cap, uint64_t dsp_addr,
@@ -196,21 +212,38 @@ int fastrpc_iobuf_encode(const FastrpcIoBuf *bufs, uint32_t count,
 /* ---- In-memory ustar + virtual /sys/devices/soc0 filesystem ---- */
 
 static void fs_normalize(const char *in, char *out, uint32_t cap) {
-    uint32_t i = 0, j = 0;
-    if (!in) { out[0] = 0; return; }
-    while (in[i] == '/' || (in[i] == '.' && in[i + 1] == '/')) {
-        if (in[i] == '/') ++i;
-        else i += 2;
+    if (!cap) return;
+    out[0] = 0;
+    if (!in) return;
+    uint32_t len = 0;
+    uint32_t seg_starts[64];
+    uint32_t depth = 0;
+    uint32_t i = 0;
+    while (in[i]) {
+        while (in[i] == '/') ++i;
+        if (!in[i]) break;
+        const uint32_t s = i;
+        while (in[i] && in[i] != '/') ++i;
+        const uint32_t slen = i - s;
+        if (slen == 1u && in[s] == '.') continue;
+        if (slen == 2u && in[s] == '.' && in[s + 1] == '.') {
+            if (depth > 0u) {
+                len = seg_starts[--depth];
+                if (len > 0u && out[len - 1u] == '/') --len;
+                out[len] = 0;
+            }
+            continue;
+        }
+        const uint32_t sep = len > 0u ? 1u : 0u;
+        if (len + sep + slen + 1u > cap) continue;
+        if (depth < 64u) seg_starts[depth++] = len + sep;
+        if (sep) out[len++] = '/';
+        for (uint32_t k = 0; k < slen; ++k) out[len++] = in[s + k];
+        out[len] = 0;
     }
-    while (in[i] && j + 1 < cap) {
-        if (in[i] == '/' && (j == 0 || out[j - 1] == '/')) { ++i; continue; }
-        out[j++] = in[i++];
-    }
-    while (j > 0 && out[j - 1] == '/') --j;
-    out[j] = 0;
 }
 
-static void fs_add_entry(ShengSensorsFs *fs, const char *raw_path, const uint8_t *data, uint32_t size, uint8_t is_dir) {
+static void fs_add_entry(ShengSensorsFs *fs, const char *raw_path, const uint8_t *data, uint32_t size, uint64_t mtime, uint8_t is_dir) {
     if (fs->count >= SHENG_FS_MAX_ENTRIES) return;
     char norm[SHENG_FS_PATH_CAP];
     fs_normalize(raw_path, norm, sizeof norm);
@@ -222,11 +255,13 @@ static void fs_add_entry(ShengSensorsFs *fs, const char *raw_path, const uint8_t
     fr_memcpy(e->path, norm, fr_strlen(norm) + 1);
     e->data = data;
     e->size = size;
+    e->mtime = mtime;
     e->is_dir = is_dir;
 }
 
-static int parse_octal(const uint8_t *p, size_t n, uint32_t *out) {
-    uint32_t v = 0, seen = 0;
+static int parse_octal64(const uint8_t *p, size_t n, uint64_t *out) {
+    uint64_t v = 0;
+    int seen = 0;
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == 0 || p[i] == ' ') {
             if (seen) break;
@@ -234,9 +269,16 @@ static int parse_octal(const uint8_t *p, size_t n, uint32_t *out) {
         }
         if (p[i] < '0' || p[i] > '7') return -1;
         seen = 1;
-        v = (v << 3) | (uint32_t)(p[i] - '0');
+        v = (v << 3) | (uint64_t)(p[i] - '0');
     }
     *out = v;
+    return 0;
+}
+
+static int parse_octal(const uint8_t *p, size_t n, uint32_t *out) {
+    uint64_t v = 0;
+    if (parse_octal64(p, n, &v) != 0) return -1;
+    *out = (uint32_t)v;
     return 0;
 }
 
@@ -255,7 +297,7 @@ int fastrpc_fs_init(ShengSensorsFs *fs, const uint8_t *tar_data, uint32_t tar_si
 
     for (uint32_t i = 0; i < sizeof kSoc0Files / sizeof kSoc0Files[0]; ++i) {
         fs_add_entry(fs, kSoc0Files[i].path, (const uint8_t *)kSoc0Files[i].text,
-                     (uint32_t)fr_strlen(kSoc0Files[i].text), 0);
+                     (uint32_t)fr_strlen(kSoc0Files[i].text), 1230768000ULL, 0);
     }
 
     if (!tar_data || tar_size < 512u) return (int)fs->count;
@@ -270,6 +312,8 @@ int fastrpc_fs_init(ShengSensorsFs *fs, const uint8_t *tar_data, uint32_t tar_si
 
         uint32_t size = 0;
         if (parse_octal(hdr + 124, 12, &size) != 0) return -1;
+        uint64_t mtime = 0;
+        if (parse_octal64(hdr + 136, 12, &mtime) != 0) mtime = 1230768000ULL;
         const uint8_t type = hdr[156];
         const uint32_t blocks = (size + 511u) / 512u;
         if (off + 512u + blocks * 512u > tar_size) return -1;
@@ -287,7 +331,7 @@ int fastrpc_fs_init(ShengSensorsFs *fs, const uint8_t *tar_data, uint32_t tar_si
 
         const uint8_t is_dir = (type == '5') ? 1u : 0u;
         if (type == 0 || type == '0' || type == '5') {
-            fs_add_entry(fs, combined, tar_data + off + 512u, size, is_dir);
+            fs_add_entry(fs, combined, tar_data + off + 512u, size, mtime, is_dir);
         }
         off += 512u + blocks * 512u;
     }
@@ -466,7 +510,7 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             }
             ShengFsOpen *op = &fs->opens[fd];
             const ShengFsEntry *ent = &fs->entries[op->entry_idx];
-            const uint32_t rem = op->pos < ent->size ? ent->size - op->pos : 0u;
+            const uint32_t rem = (!op->is_write && op->pos < ent->size) ? ent->size - op->pos : 0u;
             const uint32_t take = want < rem ? want : rem;
             fr_memset(scratch, 0, want);
             if (take && ent->data) fr_memcpy(scratch, ent->data + op->pos, take);
@@ -476,6 +520,27 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             out[0].ptr = prim_out; out[0].len = 8u;
             out[1].ptr = scratch;  out[1].len = want;
             out_count = 2u;
+        } else if (method == 5u && n_in >= 2 && in[0].len >= 8u && n_out >= 1u) {
+            /* fwrite(u32 fd, u32 len, u8 buf[]) -> {written, is_eof} */
+            const uint32_t fd = get32(in[0].ptr);
+            const uint32_t want = get32(in[0].ptr + 4);
+            if (want > in[1].len || fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir || !fs->opens[fd].is_write) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            fs->opens[fd].pos += want;
+            put32(prim_out, want);
+            put32(prim_out + 4, 0u);
+            out[0].ptr = prim_out; out[0].len = 8u;
+            out_count = 1u;
+        } else if (method == 8u && n_in >= 1 && in[0].len >= 4u && n_out >= 1u) {
+            /* ftell(u32 fd) -> u32 pos */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            put32(prim_out, fs->opens[fd].pos);
+            out[0].ptr = prim_out; out[0].len = 4u;
+            out_count = 1u;
         } else if (method == 9u && n_in >= 1 && in[0].len >= 12u) {
             /* fseek(u32 fd, i32 offset, u32 whence) */
             const uint32_t fd = get32(in[0].ptr);
@@ -485,7 +550,7 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
                 return FASTRPC_AEE_EFAILED;
             }
             ShengFsOpen *op = &fs->opens[fd];
-            const int64_t size = (int64_t)fs->entries[op->entry_idx].size;
+            const int64_t size = op->is_write ? (int64_t)op->pos : (int64_t)fs->entries[op->entry_idx].size;
             int64_t base = 0;
             if (whence == 0u) base = 0;
             else if (whence == 1u) base = (int64_t)op->pos;
@@ -494,31 +559,97 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             const int64_t target = base + (int64_t)off;
             if (target < 0 || target > size) return FASTRPC_AEE_EFAILED;
             op->pos = (uint32_t)target;
+        } else if (method == 10u && n_in >= 1 && in[0].len >= 4u && n_out >= 1u) {
+            /* flen(u32 fd) -> u64 len */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            const ShengFsOpen *op = &fs->opens[fd];
+            const uint64_t fsz = op->is_write ? (uint64_t)op->pos : (uint64_t)fs->entries[op->entry_idx].size;
+            put64(prim_out, fsz);
+            out[0].ptr = prim_out; out[0].len = 8u;
+            out_count = 1u;
+        } else if (method == 11u && n_in >= 1 && in[0].len >= 4u) {
+            /* rewind(u32 fd) */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            fs->opens[fd].pos = 0u;
+        } else if (method == 12u && n_in >= 1 && in[0].len >= 4u && n_out >= 1u) {
+            /* feof(u32 fd) -> u32 eof */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            const ShengFsOpen *op = &fs->opens[fd];
+            const uint32_t eof = (!op->is_write && op->pos >= fs->entries[op->entry_idx].size) ? 1u : 0u;
+            put32(prim_out, eof);
+            out[0].ptr = prim_out; out[0].len = 4u;
+            out_count = 1u;
+        } else if (method == 13u && n_in >= 1 && in[0].len >= 4u && n_out >= 1u) {
+            /* ferror(u32 fd) -> u32 0 */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
+            put32(prim_out, 0u);
+            out[0].ptr = prim_out; out[0].len = 4u;
+            out_count = 1u;
+        } else if ((method == 14u || method == 23u) && n_in >= 1 && in[0].len >= 4u && n_out == 0u) {
+            /* clearerr(14) / fsync(23) */
+            const uint32_t fd = get32(in[0].ptr);
+            if (fd >= SHENG_FS_MAX_OPEN || !fs->opens[fd].used || fs->opens[fd].is_dir) {
+                return FASTRPC_AEE_EFAILED;
+            }
         } else if ((method == 19u && n_in >= 5 && valid_cstr(&in[3]) && valid_cstr(&in[4]) && n_out >= 1u) ||
                    (method == 0u && n_in >= 3 && valid_cstr(&in[1]) && valid_cstr(&in[2]) && n_out >= 1u)) {
             /* fopen_with_env (19) or fopen (0) */
             const char *name = (const char *)(method == 19u ? in[3].ptr : in[1].ptr);
             const char *mode = (const char *)(method == 19u ? in[4].ptr : in[2].ptr);
             if (mode[0] == 'w' || mode[0] == 'a') {
-                fs_log(fs, "openw", name, 0);
-                return FASTRPC_AEE_EUNSUPPORTED;
+                const int slot = fs_alloc_slot(fs);
+                if (slot < 0) return FASTRPC_AEE_ENOMEMORY;
+                fr_memset(&fs->opens[slot], 0, sizeof fs->opens[slot]);
+                fs->opens[slot].used = 1u;
+                fs->opens[slot].is_write = 1u;
+                fs->open_ok++;
+                fs_log(fs, "openw", name, (uint32_t)slot);
+                put32(prim_out, (uint32_t)slot);
+                out[0].ptr = prim_out; out[0].len = 4u;
+                out_count = 1u;
+            } else {
+                const int idx = fs_resolve_file(fs, name);
+                if (idx < 0) {
+                    fs->open_miss++;
+                    fs_log(fs, "open-", name, 0);
+                    return FASTRPC_AEE_EFAILED;
+                }
+                const int slot = fs_alloc_slot(fs);
+                if (slot < 0) return FASTRPC_AEE_ENOMEMORY;
+                fr_memset(&fs->opens[slot], 0, sizeof fs->opens[slot]);
+                fs->opens[slot].used = 1u;
+                fs->opens[slot].entry_idx = (uint32_t)idx;
+                fs->open_ok++;
+                fs_log(fs, "open+", name, (uint32_t)slot);
+                put32(prim_out, (uint32_t)slot);
+                out[0].ptr = prim_out; out[0].len = 4u;
+                out_count = 1u;
             }
-            const int idx = fs_resolve_file(fs, name);
-            if (idx < 0) {
-                fs->open_miss++;
-                fs_log(fs, "open-", name, 0);
-                return FASTRPC_AEE_EFAILED;
-            }
-            const int slot = fs_alloc_slot(fs);
-            if (slot < 0) return FASTRPC_AEE_ENOMEMORY;
-            fr_memset(&fs->opens[slot], 0, sizeof fs->opens[slot]);
-            fs->opens[slot].used = 1u;
-            fs->opens[slot].entry_idx = (uint32_t)idx;
-            fs->open_ok++;
-            fs_log(fs, "open+", name, (uint32_t)slot);
-            put32(prim_out, (uint32_t)slot);
-            out[0].ptr = prim_out; out[0].len = 4u;
+        } else if (method == 22u && n_in >= 2 && valid_cstr(&in[1]) && n_out >= 1u) {
+            /* fileExists(path) -> u8 */
+            const char *path = (const char *)in[1].ptr;
+            char norm[SHENG_FS_PATH_CAP], aliased[SHENG_FS_PATH_CAP];
+            fs_normalize(path, norm, sizeof norm);
+            fs_alias(norm, aliased, sizeof aliased);
+            prim_out[0] = (fs_resolve_file(fs, path) >= 0 || fs_has_dir(fs, aliased)) ? 1u : 0u;
+            out[0].ptr = prim_out; out[0].len = 1u;
             out_count = 1u;
+        } else if ((method == 24u || method == 29u || method == 30u) && n_in >= 2 && valid_cstr(&in[1]) && n_out == 0u) {
+            /* fremove(24) / mkdir(29) / rmdir(30) */
+            const char *tag = (method == 24u) ? "frem" : (method == 29u) ? "mkdir" : "rmdir";
+            fs_log(fs, tag, (const char *)in[1].ptr, 0);
         } else if (method == 26u && n_in >= 2 && valid_cstr(&in[1]) && n_out >= 1u) {
             /* opendir(name) -> u64 dir_handle */
             char norm[SHENG_FS_PATH_CAP], aliased[SHENG_FS_PATH_CAP];
@@ -602,12 +733,15 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             fs_alias(norm, aliased, sizeof aliased);
             int idx = fs_resolve_file(fs, path);
             uint32_t mode = 0100644u, nlink = 1u;
-            uint64_t size = 0, ino = 1;
+            uint64_t size = 0, ino = 1, mtime = 1230768000ULL;
             if (idx >= 0) {
                 ino = (uint64_t)(idx + 1);
                 size = fs->entries[idx].size;
+                mtime = fs->entries[idx].mtime ? fs->entries[idx].mtime : 1230768000ULL;
                 fs->stat_ok++;
             } else if (fs_has_dir(fs, aliased)) {
+                const int didx = fs_find_exact(fs, aliased);
+                if (didx >= 0 && fs->entries[didx].mtime) mtime = fs->entries[didx].mtime;
                 mode = 0040755u;
                 nlink = 2u;
                 ino = 0x1000ULL;
@@ -623,8 +757,17 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             put32(scratch + 24, mode);
             put32(scratch + 28, nlink);
             put64(scratch + 40, size);
+            put64(scratch + 48, mtime);
+            put64(scratch + 64, mtime);
+            put64(scratch + 80, mtime);
             out[0].ptr = scratch; out[0].len = 96u;
             out_count = 1u;
+        } else if (method == 32u && n_in >= 1 && in[0].len >= 8u && n_out == 0u) {
+            /* ftrunc(u32 fd, u32 offset) */
+            fs_log(fs, "ftrunc", NULL, get32(in[0].ptr));
+        } else if (method == 33u && n_in >= 3 && valid_cstr(&in[1]) && valid_cstr(&in[2]) && n_out == 0u) {
+            /* frename(oldpath, newpath) */
+            fs_log(fs, "fren", (const char *)in[2].ptr, 0);
         } else {
             fs->unknown_calls++;
             fs_log(fs, "std_unk", NULL, method);

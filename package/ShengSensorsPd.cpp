@@ -28,9 +28,10 @@ namespace {
 constexpr uint64_t kDefaultPa = 0xd1000000ULL;
 constexpr uint32_t kDmaBytes = 256u * 1024u;
 constexpr uint32_t kTarMaxBytes = 2u * 1024u * 1024u;
-constexpr uint32_t kMaxReplyBytes = 32u * 1024u;
-constexpr uint32_t kMaxScratchBytes = 16u * 1024u;
-constexpr uint32_t kListenerInCap = 4096u;
+constexpr uint32_t kMaxReplyBytes = 64u * 1024u;
+constexpr uint32_t kMaxScratchBytes = 32u * 1024u;
+constexpr uint32_t kListenerInCap = 32u * 1024u;
+constexpr uint32_t kMaxListenerInBytes = 64u * 1024u;
 constexpr uint32_t kHandshakeTimeoutMs = 5000u;
 
 struct Window {
@@ -84,6 +85,11 @@ struct DiagStats {
     uint32_t stat_miss;
     uint32_t dir_calls;
     uint32_t unk_calls;
+    uint32_t last_hdl;
+    uint32_t last_sc;
+    uint32_t last_in_len;
+    uint32_t last_out_len;
+    uint32_t last_ret;
 };
 
 DiagStats gStats;
@@ -408,11 +414,11 @@ void sensorsPdThread(void *, wait_result_t) {
 
     uint8_t *reply_buf = static_cast<uint8_t *>(IOMallocData(kMaxReplyBytes));
     uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kMaxScratchBytes));
-    uint8_t *in_copy = static_cast<uint8_t *>(IOMallocData(kListenerInCap));
+    uint8_t *in_copy = static_cast<uint8_t *>(IOMallocData(kMaxListenerInBytes));
     if (!reply_buf || !scratch || !in_copy) {
         if (reply_buf) IOFreeData(reply_buf, kMaxReplyBytes);
         if (scratch) IOFreeData(scratch, kMaxScratchBytes);
-        if (in_copy) IOFreeData(in_copy, kListenerInCap);
+        if (in_copy) IOFreeData(in_copy, kMaxListenerInBytes);
         return;
     }
 
@@ -422,6 +428,7 @@ void sensorsPdThread(void *, wait_result_t) {
 
     uint32_t ret_rctx = 0, ret_res = 0xffffffffu, ret_len = 0;
     for (;;) {
+        if (ret_res != 0u) ret_len = 0u;
         const uint32_t next_prim[4] = {ret_rctx, ret_res, ret_len, kListenerInCap};
         const FastrpcArg next_args[4] = {
             {next_prim, sizeof next_prim},
@@ -430,6 +437,16 @@ void sensorsPdThread(void *, wait_result_t) {
             {nullptr, kListenerInCap},
         };
         rc = rpcInvoke(cid, FASTRPC_ADSP_LISTENER_HANDLE, FASTRPC_SCALARS(4u, 2u, 2u), next_args, 4u, offs, 0u, &rv);
+        if (rc == 0 && rv != 0 && static_cast<uint32_t>(rv) != 0x8000040du) {
+            const uint32_t retry_prim[4] = {ret_rctx, static_cast<uint32_t>(rv), 0u, kListenerInCap};
+            const FastrpcArg retry_args[4] = {
+                {retry_prim, sizeof retry_prim},
+                {nullptr, 0u},
+                {nullptr, 16u},
+                {nullptr, kListenerInCap},
+            };
+            rc = rpcInvoke(cid, FASTRPC_ADSP_LISTENER_HANDLE, FASTRPC_SCALARS(4u, 2u, 2u), retry_args, 4u, offs, 0u, &rv);
+        }
         if (rc || rv) {
             IOLockLock(gLock);
             gStats.stage = -StListening;
@@ -442,8 +459,28 @@ void sensorsPdThread(void *, wait_result_t) {
         const uint32_t req_rctx = hdr_out[0];
         const uint32_t req_hdl = hdr_out[1];
         const uint32_t req_sc = hdr_out[2];
-        const uint32_t in_len = hdr_out[3] <= kListenerInCap ? hdr_out[3] : kListenerInCap;
-        if (in_len) memcpy(in_copy, gDmaVa + offs[3], in_len);
+        const uint32_t req_len = hdr_out[3];
+        uint32_t in_len = req_len <= kMaxListenerInBytes ? req_len : kMaxListenerInBytes;
+        const uint32_t head_len = in_len <= kListenerInCap ? in_len : kListenerInCap;
+        if (head_len) memcpy(in_copy, gDmaVa + offs[3], head_len);
+        if (req_len > kListenerInCap && req_len <= kMaxListenerInBytes) {
+            const uint32_t need = req_len - kListenerInCap;
+            const uint32_t get_prim[3] = {req_rctx, kListenerInCap, need};
+            const FastrpcArg get_args[3] = {
+                {get_prim, sizeof get_prim},
+                {nullptr, 4u},
+                {nullptr, need},
+            };
+            uint32_t get_offs[FASTRPC_MAX_ARGS] = {};
+            int32_t get_rv = 0;
+            const int get_rc = rpcInvoke(cid, FASTRPC_ADSP_LISTENER_HANDLE, FASTRPC_SCALARS(5u, 1u, 2u),
+                                         get_args, 3u, get_offs, kHandshakeTimeoutMs, &get_rv);
+            if (!get_rc && !get_rv) {
+                memcpy(in_copy + kListenerInCap, gDmaVa + get_offs[2], need);
+            } else {
+                in_len = kListenerInCap;
+            }
+        }
 
         uint32_t out_len = 0;
         const uint32_t res = fastrpc_reverse_dispatch(gFs, req_hdl, req_sc, in_copy, in_len,
@@ -460,12 +497,17 @@ void sensorsPdThread(void *, wait_result_t) {
         gStats.stat_miss = gFs->stat_miss;
         gStats.dir_calls = gFs->dir_calls;
         gStats.unk_calls = gFs->unknown_calls;
+        gStats.last_hdl = req_hdl;
+        gStats.last_sc = req_sc;
+        gStats.last_in_len = req_len;
+        gStats.last_out_len = out_len;
+        gStats.last_ret = res;
         IOLockUnlock(gLock);
     }
 
     IOFreeData(reply_buf, kMaxReplyBytes);
     IOFreeData(scratch, kMaxScratchBytes);
-    IOFreeData(in_copy, kListenerInCap);
+    IOFreeData(in_copy, kMaxListenerInBytes);
 }
 #endif
 }  // namespace
@@ -501,23 +543,32 @@ extern "C" size_t sheng_fastrpc_diag_text(char *out, size_t capacity) {
     if (!gLock) return 0;
     DiagStats s = {};
     char log_copy[SHENG_FS_LOG_CAP];
+    char tail_copy[SHENG_FS_TAIL_CAP];
     log_copy[0] = 0;
+    tail_copy[0] = 0;
     IOLockLock(gLock);
     s = gStats;
     if (gFs) {
         memcpy(log_copy, gFs->log, sizeof log_copy);
         log_copy[sizeof log_copy - 1] = 0;
+        memcpy(tail_copy, gFs->tail_log, sizeof tail_copy);
+        tail_copy[sizeof tail_copy - 1] = 0;
     }
     IOLockUnlock(gLock);
     int n = snprintf(out, capacity,
-                     "fastrpc: st=%d err=%d tar=%u entries=%u sid=%u smmu=%x tx=%u rx=%u req=%u rv=%d open=%u/%u stat=%u/%u dir=%u unk=%u\n",
+                     "fastrpc: st=%d err=%d tar=%u entries=%u sid=%u smmu=%x tx=%u rx=%u req=%u rv=%d open=%u/%u stat=%u/%u dir=%u unk=%u last=%x:%x/%u/%u/%x\n",
                      s.stage, s.error, s.tar_bytes, s.fs_entries, s.sid, (unsigned)s.smmu_res,
                      s.calls_sent, s.rsps_rx, s.reverse_reqs, s.last_retval,
-                     s.open_ok, s.open_miss, s.stat_ok, s.stat_miss, s.dir_calls, s.unk_calls);
+                     s.open_ok, s.open_miss, s.stat_ok, s.stat_miss, s.dir_calls, s.unk_calls,
+                     s.last_hdl, s.last_sc, s.last_in_len, s.last_out_len, s.last_ret);
     if (n <= 0) return 0;
     size_t at = (size_t)n < capacity ? (size_t)n : capacity - 1;
     if (log_copy[0] && capacity - at > 16) {
         int m = snprintf(out + at, capacity - at, "fastrpc-log: %s\n", log_copy);
+        if (m > 0) at += (size_t)m < capacity - at ? (size_t)m : capacity - at - 1;
+    }
+    if (tail_copy[0] && capacity - at > 16) {
+        int m = snprintf(out + at, capacity - at, "fastrpc-tail: %s\n", tail_copy);
         if (m > 0) at += (size_t)m < capacity - at ? (size_t)m : capacity - at - 1;
     }
     return at;

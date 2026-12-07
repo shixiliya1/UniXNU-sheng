@@ -69,12 +69,13 @@ static void test_iobuf_codec(void) {
     CHECK(dec[0].len == 0 && dec[1].len == 3 && !memcmp(dec[1].ptr, b1, 3));
 }
 
-static uint32_t build_ustar_entry(uint8_t *dst, const char *name, const char *content, uint8_t type) {
+static uint32_t build_ustar_entry(uint8_t *dst, const char *name, const char *content, uint64_t mtime, uint8_t type) {
     uint8_t *hdr = dst;
     memset(hdr, 0, 512);
     memcpy(hdr, name, strlen(name));
     const uint32_t sz = content ? (uint32_t)strlen(content) : 0u;
     snprintf((char *)hdr + 124, 12, "%011o", sz);
+    snprintf((char *)hdr + 136, 12, "%011llo", (unsigned long long)mtime);
     hdr[156] = type;
     memcpy(hdr + 257, "ustar", 6);
     memset(hdr + 148, ' ', 8);
@@ -99,10 +100,11 @@ static void test_fs_and_dispatch(const uint8_t *real_tar, uint32_t real_tar_sz) 
     static ShengSensorsFs fs;
     static uint8_t tar[8192];
     uint32_t off = 0;
-    off += build_ustar_entry(tar + off, "vendor/etc/sensors/sns_reg_config", "version=14\n", '0');
-    off += build_ustar_entry(tar + off, "odm/etc/sensors/config/", NULL, '5');
-    off += build_ustar_entry(tar + off, "odm/etc/sensors/config/sm8550_stk3bcx_0.json", "{\"ok\":1}\n", '0');
-    off += build_ustar_entry(tar + off, "mnt/vendor/persist/sensors/registry/registry/stk3bcx_0", "reg", '0');
+    off += build_ustar_entry(tar + off, "vendor/etc/sensors/sns_reg_config", "version=14\n", 1230768000ULL, '0');
+    off += build_ustar_entry(tar + off, "odm/etc/sensors/config/", NULL, 1230768000ULL, '5');
+    off += build_ustar_entry(tar + off, "odm/etc/sensors/config/sm8550_stk3bcx_0.json", "{\"ok\":1}\n", 1230768000ULL, '0');
+    off += build_ustar_entry(tar + off, "mnt/vendor/persist/sensors/registry/sns_reg_version", "version=14\n", 42ULL, '0');
+    off += build_ustar_entry(tar + off, "mnt/vendor/persist/sensors/registry/registry/stk3bcx_0", "reg", 1796573042ULL, '0');
     memset(tar + off, 0, 1024);
     off += 1024;
 
@@ -155,7 +157,16 @@ static void test_fs_and_dispatch(const uint8_t *real_tar, uint32_t real_tar_sz) 
     req_len = encode_call(stat_arg, 2, req, sizeof req);
     CHECK(fastrpc_reverse_dispatch(&fs, 1, FASTRPC_SCALARS(31, 2, 1), req, req_len, scratch, sizeof scratch, rep, sizeof rep, &rep_len) == 0);
     CHECK(fastrpc_iobuf_decode(rep, rep_len, FASTRPC_SCALARS(0, 1, 0), rep_views, 4) == 1 && rep_views[0].len == 96);
-    CHECK(rd32(rep_views[0].ptr + 24) == 0100644u && rd64(rep_views[0].ptr + 40) == 3ULL);
+    CHECK(rd32(rep_views[0].ptr + 24) == 0100644u && rd64(rep_views[0].ptr + 40) == 3ULL && rd64(rep_views[0].ptr + 64) == 1796573042ULL);
+
+    /* 5b. stat with .. traversal: "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version" */
+    const char dotdot_path[] = "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version";
+    wr32(prim, 31u); wr32(prim + 4, sizeof dotdot_path);
+    const FastrpcIoBuf stat_dd[2] = {{prim, 8}, {(const uint8_t *)dotdot_path, sizeof dotdot_path}};
+    req_len = encode_call(stat_dd, 2, req, sizeof req);
+    CHECK(fastrpc_reverse_dispatch(&fs, 1, FASTRPC_SCALARS(31, 2, 1), req, req_len, scratch, sizeof scratch, rep, sizeof rep, &rep_len) == 0);
+    CHECK(fastrpc_iobuf_decode(rep, rep_len, FASTRPC_SCALARS(0, 1, 0), rep_views, 4) == 1 && rep_views[0].len == 96);
+    CHECK(rd64(rep_views[0].ptr + 40) == 11ULL && rd64(rep_views[0].ptr + 64) == 42ULL);
 
     /* 6. opendir("/odm/etc/sensors/config") + readdir -> "sm8550_stk3bcx_0.json", then EOF */
     const char dirp[] = "/odm/etc/sensors/config";
@@ -188,7 +199,7 @@ static void test_fs_and_dispatch(const uint8_t *real_tar, uint32_t real_tar_sz) 
         req_len = encode_call(s2, 2, req, sizeof req);
         CHECK(fastrpc_reverse_dispatch(&fs, 1, FASTRPC_SCALARS(31, 2, 1), req, req_len, scratch, sizeof scratch, rep, sizeof rep, &rep_len) == 0);
         CHECK(fastrpc_iobuf_decode(rep, rep_len, FASTRPC_SCALARS(0, 1, 0), rep_views, 4) == 1);
-        CHECK(rd64(rep_views[0].ptr + 40) == 8343ULL);
+        CHECK(rd64(rep_views[0].ptr + 40) == 8343ULL && rd64(rep_views[0].ptr + 64) == 1230768000ULL);
     }
 }
 

@@ -22,7 +22,7 @@ extern "C" {
 #define FASTRPC_AEE_SUCCESS 0u
 #define FASTRPC_AEE_EFAILED 1u
 #define FASTRPC_AEE_ENOMEMORY 2u
-#define FASTRPC_AEE_EBADPARM 10u
+#define FASTRPC_AEE_EBADPARM 14u
 #define FASTRPC_AEE_EUNSUPPORTED 20u
 
 #define FASTRPC_SCALARS(method, inbufs, outbufs) \
@@ -43,6 +43,7 @@ extern "C" {
 #define SHENG_FS_PATH_CAP 128u
 #define SHENG_FS_MAX_OPEN 32u
 #define SHENG_FS_LOG_CAP 512u
+#define SHENG_FS_TAIL_CAP 384u
 
 /* GLINK wire messages on "fastrpcglink-apps-dsp" (40-byte request, 16-byte response). */
 typedef struct {
@@ -75,12 +76,14 @@ typedef struct {
     char path[SHENG_FS_PATH_CAP];
     const uint8_t *data;
     uint32_t size;
+    uint64_t mtime;
     uint8_t is_dir;
 } ShengFsEntry;
 
 typedef struct {
     uint8_t used;
     uint8_t is_dir;
+    uint8_t is_write;
     uint32_t entry_idx;
     uint32_t pos;
     char dir_prefix[SHENG_FS_PATH_CAP];
@@ -99,6 +102,8 @@ typedef struct {
     uint32_t unknown_calls;
     char log[SHENG_FS_LOG_CAP];
     uint32_t log_len;
+    char tail_log[SHENG_FS_TAIL_CAP];
+    uint32_t tail_len;
 } ShengSensorsFs;
 
 /* Packs a FastRPC invoke into dma_va (page-aligned, dma_cap bytes, DSP-visible base dsp_addr).
