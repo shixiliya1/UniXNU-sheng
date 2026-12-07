@@ -33,30 +33,27 @@ static uint32_t make_qmi_ind(uint8_t *out, uint16_t txn, const uint8_t *pb, uint
     return 12u + pb_len;
 }
 
-static uint32_t make_qmi_resp(uint8_t *out, uint16_t txn, uint16_t res, uint16_t err) {
+static uint32_t make_qmi_resp(uint8_t *out, uint16_t txn, uint16_t res, uint16_t err, uint64_t client_id, int has_res11, uint32_t res11) {
+    uint32_t at = 7u;
     out[0] = QCOM_QMI_RESPONSE;
     wr16(out + 1, txn);
     wr16(out + 3, SHENG_ALS_QMI_REQ);
-    wr16(out + 5, 7u);
-    out[7] = 0x02u;
-    wr16(out + 8, 4u);
-    wr16(out + 10, res);
-    wr16(out + 12, err);
-    return 14u;
+    out[at++] = 0x02u; wr16(out + at, 4u); at += 2u; wr16(out + at, res); wr16(out + at + 2u, err); at += 4u;
+    out[at++] = 0x10u; wr16(out + at, 8u); at += 2u; wr64(out + at, client_id); at += 8u;
+    if (has_res11) {
+        out[at++] = 0x11u; wr16(out + at, 4u); at += 2u; wr32(out + at, res11); at += 4u;
+    }
+    wr16(out + 5, (uint16_t)(at - 7u));
+    return at;
 }
 
 static uint32_t make_event_msg(uint8_t *pb, uint64_t suid_lo, uint64_t suid_hi, uint32_t msg_id,
                                const uint8_t *payload, uint32_t plen, int suid_last) {
     uint8_t ev[128];
     uint32_t ep = 0;
-    ev[ep++] = 0x08u;
-    uint32_t m = msg_id;
-    do {
-        uint8_t b = (uint8_t)(m & 0x7fu);
-        m >>= 7;
-        if (m) b |= 0x80u;
-        ev[ep++] = b;
-    } while (m);
+    ev[ep++] = 0x0du; /* fixed32 msg_id = 1 */
+    wr32(ev + ep, msg_id);
+    ep += 4u;
     if (payload && plen) {
         ev[ep++] = 0x1au;
         ev[ep++] = (uint8_t)plen;
@@ -114,6 +111,9 @@ static void test_protocol_flow(void) {
     const uint32_t rlen = sheng_als_build_suid_req(req, sizeof req, 0x0001u);
     CHECK(rlen > 12u && req[0] == QCOM_QMI_REQUEST && rd16(req + 3) == SHENG_ALS_QMI_REQ);
     CHECK(req[7] == 0x01u && rd16(req + 8) == (uint16_t)(rlen - 10u) && rd16(req + 10) == (uint16_t)(rlen - 12u));
+    /* pb[20] = 0x15 (fixed32 msg_id=512), pb[25..30] = 0x1a 04 08 01 10 00 (APSS=1, WAKEUP=0) */
+    CHECK(req[12 + 20] == 0x15u && req[12 + 21] == 0x00u && req[12 + 22] == 0x02u && req[12 + 23] == 0u && req[12 + 24] == 0u);
+    CHECK(req[12 + 25] == 0x1au && req[12 + 26] == 4u && req[12 + 27] == 0x08u && req[12 + 28] == 1u && req[12 + 29] == 0x10u && req[12 + 30] == 0u);
     CHECK(strstr((const char *)req + 12, "ambient_light") != NULL);
 
     ShengAlsState st = {0};
@@ -122,10 +122,14 @@ static void test_protocol_flow(void) {
     uint32_t reply_len = 0;
     int got_sample = 0;
 
-    /* 1. QMI response OK */
-    const uint32_t resp_len = make_qmi_resp(ind, 1u, 0u, 0u);
+    /* 1. QMI response OK + client_id + TLV 0x11 result=0, and non-zero TLV 0x11 check */
+    const uint32_t resp_len = make_qmi_resp(ind, 1u, 0u, 0u, 0x123456789abcdef0ULL, 1, 0u);
     sheng_als_process_qmi(&st, ind, resp_len, reply, sizeof reply, &reply_len, &got_sample);
-    CHECK(st.resp_cnt == 1u && st.err_cnt == 0u && reply_len == 0u && !got_sample);
+    CHECK(st.resp_cnt == 1u && st.err_cnt == 0u && st.client_id == 0x123456789abcdef0ULL && st.last_resp_res == 0u && reply_len == 0u && !got_sample);
+    const uint32_t bad_resp_len = make_qmi_resp(ind, 2u, 0u, 0u, 0x123456789abcdef0ULL, 1, 4u);
+    sheng_als_process_qmi(&st, ind, bad_resp_len, reply, sizeof reply, &reply_len, &got_sample);
+    CHECK(st.resp_cnt == 2u && st.err_cnt == 1u && st.last_resp_res == 4u);
+    st.err_cnt = 0u; st.last_resp_res = 0u;
 
     /* 2. Empty sns_suid_event -> no subscribe */
     uint32_t pb_len = make_event_msg(pb, SHENG_ALS_SUID_LOOKUP, SHENG_ALS_SUID_LOOKUP, SHENG_ALS_MSG_SUID_EVENT, NULL, 0u, 0);

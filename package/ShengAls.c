@@ -12,6 +12,10 @@ static uint32_t als_le32(const uint8_t *p) { return (uint32_t)als_le16(p) | ((ui
 static uint64_t als_le64(const uint8_t *p) { return (uint64_t)als_le32(p) | ((uint64_t)als_le32(p + 4) << 32); }
 
 static void als_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void als_put32(uint8_t *p, uint32_t v) {
+    als_put16(p, (uint16_t)v);
+    als_put16(p + 2, (uint16_t)(v >> 16));
+}
 static void als_put64(uint8_t *p, uint64_t v) {
     for (unsigned i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8u * i));
 }
@@ -84,17 +88,17 @@ static uint32_t build_client_req_qmi(uint8_t *out, uint32_t cap, uint16_t txn, u
     als_put64(pb + p, suid_hi);
     p += 8u;
 
-    /* Field 2: msg_id */
-    pb[p++] = 0x10u;
-    p = pb_put_varint(pb, p, sizeof pb, msg_id);
-    if (!p) return 0;
+    /* Field 2: msg_id (required fixed32 = 2, tag 0x15 + 4-byte LE) */
+    pb[p++] = 0x15u;
+    als_put32(pb + p, msg_id);
+    p += 4u;
 
-    /* Field 3: susp_config { client_proc_type=APSS(0), delivery_type=WAKEUP(0) } */
+    /* Field 3: susp_config { client_proc_type=1 (APSS), delivery_type=0 (WAKEUP) } */
     if (p + 6u > sizeof pb) return 0;
     pb[p++] = 0x1au;
     pb[p++] = 4u;
     pb[p++] = 0x08u;
-    pb[p++] = 0u;
+    pb[p++] = 1u;
     pb[p++] = 0x10u;
     pb[p++] = 0u;
 
@@ -318,7 +322,12 @@ static void handle_client_event(ShengAlsState *s, uint64_t ev_suid_lo, uint64_t 
         if (!pb_read_varint(ev_buf, ev_len, &pos, &tag)) return;
         const uint32_t fid = (uint32_t)(tag >> 3);
         const uint32_t wt = (uint32_t)(tag & 7u);
-        if (fid == 1u && wt == 0u) {
+        if (fid == 1u && wt == 5u) {
+            if (ev_len - pos < 4u) return;
+            msg_id = als_le32(ev_buf + pos);
+            pos += 4u;
+            has_msg_id = 1;
+        } else if (fid == 1u && wt == 0u) {
             uint64_t v = 0;
             if (!pb_read_varint(ev_buf, ev_len, &pos, &v)) return;
             msg_id = (uint32_t)v;
@@ -334,6 +343,7 @@ static void handle_client_event(ShengAlsState *s, uint64_t ev_suid_lo, uint64_t 
         }
     }
     if (!has_msg_id) return;
+    __atomic_store_n(&s->last_ind_msgid, msg_id, __ATOMIC_RELAXED);
 
     if (ev_suid_lo == SHENG_ALS_SUID_LOOKUP && ev_suid_hi == SHENG_ALS_SUID_LOOKUP &&
         msg_id == SHENG_ALS_MSG_SUID_EVENT && payload) {
@@ -402,10 +412,21 @@ void sheng_als_process_qmi(ShengAlsState *s, const uint8_t *data, uint32_t len, 
                 __atomic_fetch_add(&s->err_cnt, 1u, __ATOMIC_RELAXED);
             }
         }
+        const uint8_t *tlv10 = qcom_qmi_tlv(&m, 0x10u, &sz);
+        if (tlv10 && sz >= 8u) {
+            __atomic_store_n(&s->client_id, als_le64(tlv10), __ATOMIC_RELAXED);
+        }
+        const uint8_t *tlv11 = qcom_qmi_tlv(&m, 0x11u, &sz);
+        if (tlv11 && sz >= 4u) {
+            const uint32_t res11 = als_le32(tlv11);
+            __atomic_store_n(&s->last_resp_res, res11, __ATOMIC_RELAXED);
+            if (res11 != 0u) __atomic_fetch_add(&s->err_cnt, 1u, __ATOMIC_RELAXED);
+        }
         return;
     }
 
-    if (m.type != QCOM_QMI_INDICATION || m.message != SHENG_ALS_QMI_IND) return;
+    if (m.type != QCOM_QMI_INDICATION ||
+        (m.message != SHENG_ALS_QMI_IND && m.message != SHENG_ALS_QMI_JUMBO_IND)) return;
     __atomic_fetch_add(&s->ind_cnt, 1u, __ATOMIC_RELAXED);
 
     uint32_t tlv_sz = 0;
@@ -554,6 +575,9 @@ size_t sheng_als_diag_text(char *out, size_t cap) {
     const uint32_t err = __atomic_load_n(&gAls.err_cnt, __ATOMIC_RELAXED);
     const uint32_t qerr = __atomic_load_n(&gAls.last_qmi_err, __ATOMIC_RELAXED);
     const uint32_t snserr = __atomic_load_n(&gAls.last_sns_err, __ATOMIC_RELAXED);
+    const uint32_t rres = __atomic_load_n(&gAls.last_resp_res, __ATOMIC_RELAXED);
+    const uint32_t imsg = __atomic_load_n(&gAls.last_ind_msgid, __ATOMIC_RELAXED);
+    const uint64_t cid = __atomic_load_n(&gAls.client_id, __ATOMIC_RELAXED);
 
     size_t at = 0;
     als_put_str(out, &at, cap, "als: st="); als_put_u32(out, &at, cap, st);
@@ -571,6 +595,9 @@ size_t sheng_als_diag_text(char *out, size_t cap) {
     als_put_str(out, &at, cap, " err="); als_put_u32(out, &at, cap, err);
     als_put_str(out, &at, cap, " qerr="); als_put_u32(out, &at, cap, qerr);
     als_put_str(out, &at, cap, " snserr="); als_put_u32(out, &at, cap, snserr);
+    als_put_str(out, &at, cap, " rres="); als_put_u32(out, &at, cap, rres);
+    als_put_str(out, &at, cap, " imsg="); als_put_u32(out, &at, cap, imsg);
+    als_put_str(out, &at, cap, " cid="); als_put_hex64(out, &at, cap, cid);
     als_put_ch(out, &at, cap, '\n');
     out[at] = 0;
     return at;

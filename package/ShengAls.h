@@ -14,6 +14,7 @@ extern "C" {
 #define SHENG_ALS_QRTR_PORT        2u
 #define SHENG_ALS_QMI_REQ          0x0020u
 #define SHENG_ALS_QMI_IND          0x0021u
+#define SHENG_ALS_QMI_JUMBO_IND    0x0022u
 #define SHENG_ALS_SUID_LOOKUP      0xababababababababULL
 #define SHENG_ALS_MSG_SUID_REQ     512u
 #define SHENG_ALS_MSG_SUID_EVENT   768u
@@ -49,6 +50,9 @@ typedef struct {
     uint32_t err_cnt;
     uint32_t last_qmi_err;
     uint32_t last_sns_err;
+    uint32_t last_resp_res;
+    uint32_t last_ind_msgid;
+    uint64_t client_id;
 } ShengAlsState;
 
 uint32_t sheng_als_build_suid_req(uint8_t *out, uint32_t cap, uint16_t txn);
