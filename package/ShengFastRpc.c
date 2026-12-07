@@ -494,7 +494,7 @@ uint32_t fastrpc_reverse_dispatch(ShengSensorsFs *fs, uint32_t handle, uint32_t 
             const int64_t target = base + (int64_t)off;
             if (target < 0 || target > size) return FASTRPC_AEE_EFAILED;
             op->pos = (uint32_t)target;
-        } else if ((method == 19u && n_in >= 5 && valid_cstr(&in[1]) && valid_cstr(&in[3]) && valid_cstr(&in[4]) && n_out >= 1u) ||
+        } else if ((method == 19u && n_in >= 5 && valid_cstr(&in[3]) && valid_cstr(&in[4]) && n_out >= 1u) ||
                    (method == 0u && n_in >= 3 && valid_cstr(&in[1]) && valid_cstr(&in[2]) && n_out >= 1u)) {
             /* fopen_with_env (19) or fopen (0) */
             const char *name = (const char *)(method == 19u ? in[3].ptr : in[1].ptr);

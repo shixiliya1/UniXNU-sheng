@@ -95,7 +95,7 @@ uint64_t gWaitCtx;
 volatile uint32_t gRspDone;
 int32_t gRspRetval;
 
-ShengSensorsFs gFs;
+ShengSensorsFs *gFs;
 
 Window gSmmuW, gDmaW;
 uint64_t gDspAddr;
@@ -245,9 +245,19 @@ bool loadSensorsTar(const char *path) {
             const int rrc = sheng_fw_read(h, 0, buf, (size_t)sz);
             sheng_fw_close(h);
             if (rrc == 0) {
-                const int cnt = fastrpc_fs_init(&gFs, buf, (uint32_t)sz);
+                ShengSensorsFs *fs = static_cast<ShengSensorsFs *>(IOMallocData(sizeof(ShengSensorsFs)));
+                if (!fs) {
+                    IOFreeData(buf, (vm_size_t)sz);
+                    IOLockLock(gLock);
+                    gStats.stage = -StTarLoaded;
+                    gStats.error = -ENOMEM;
+                    IOLockUnlock(gLock);
+                    return false;
+                }
+                const int cnt = fastrpc_fs_init(fs, buf, (uint32_t)sz);
                 if (cnt > 0) {
                     IOLockLock(gLock);
+                    gFs = fs;
                     gStats.tar_bytes = (uint32_t)sz;
                     gStats.fs_entries = (uint32_t)cnt;
                     gStats.stage = StTarLoaded;
@@ -255,6 +265,7 @@ bool loadSensorsTar(const char *path) {
                     IOLockUnlock(gLock);
                     return true;
                 }
+                IOFreeData(fs, sizeof(ShengSensorsFs));
             }
             IOFreeData(buf, (vm_size_t)sz);
             IOLockLock(gLock);
@@ -284,6 +295,7 @@ void sensorsPdThread(void *, wait_result_t) {
     }
 
     IOLockLock(gLock);
+    gStats.sid = sid;
     gStats.stage = StWaitGlink;
     IOLockUnlock(gLock);
 
@@ -294,7 +306,6 @@ void sensorsPdThread(void *, wait_result_t) {
 
     IOLockLock(gLock);
     gStats.stage = StWaitTar;
-    gStats.sid = sid;
     IOLockUnlock(gLock);
 
     if (!loadSensorsTar("/private/var/firmware/sensors.tar")) return;
@@ -423,7 +434,7 @@ void sensorsPdThread(void *, wait_result_t) {
         if (in_len) memcpy(in_copy, gDmaVa + offs[3], in_len);
 
         uint32_t out_len = 0;
-        const uint32_t res = fastrpc_reverse_dispatch(&gFs, req_hdl, req_sc, in_copy, in_len,
+        const uint32_t res = fastrpc_reverse_dispatch(gFs, req_hdl, req_sc, in_copy, in_len,
                                                       scratch, kMaxScratchBytes, reply_buf, kMaxReplyBytes, &out_len);
         ret_rctx = req_rctx;
         ret_res = res;
@@ -431,12 +442,12 @@ void sensorsPdThread(void *, wait_result_t) {
 
         IOLockLock(gLock);
         gStats.reverse_reqs++;
-        gStats.open_ok = gFs.open_ok;
-        gStats.open_miss = gFs.open_miss;
-        gStats.stat_ok = gFs.stat_ok;
-        gStats.stat_miss = gFs.stat_miss;
-        gStats.dir_calls = gFs.dir_calls;
-        gStats.unk_calls = gFs.unknown_calls;
+        gStats.open_ok = gFs->open_ok;
+        gStats.open_miss = gFs->open_miss;
+        gStats.stat_ok = gFs->stat_ok;
+        gStats.stat_miss = gFs->stat_miss;
+        gStats.dir_calls = gFs->dir_calls;
+        gStats.unk_calls = gFs->unknown_calls;
         IOLockUnlock(gLock);
     }
 
@@ -478,10 +489,13 @@ extern "C" size_t sheng_fastrpc_diag_text(char *out, size_t capacity) {
     if (!gLock) return 0;
     DiagStats s = {};
     char log_copy[SHENG_FS_LOG_CAP];
+    log_copy[0] = 0;
     IOLockLock(gLock);
     s = gStats;
-    memcpy(log_copy, gFs.log, sizeof log_copy);
-    log_copy[sizeof log_copy - 1] = 0;
+    if (gFs) {
+        memcpy(log_copy, gFs->log, sizeof log_copy);
+        log_copy[sizeof log_copy - 1] = 0;
+    }
     IOLockUnlock(gLock);
     int n = snprintf(out, capacity,
                      "fastrpc: st=%d err=%d tar=%u entries=%u sid=%u smmu=%x tx=%u rx=%u req=%u rv=%d open=%u/%u stat=%u/%u dir=%u unk=%u\n",
