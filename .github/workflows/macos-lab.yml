@@ -60,7 +60,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}
+  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || format('images-{0}', inputs.runner || 'macos-26') }}
   cancel-in-progress: false
 
 jobs:
