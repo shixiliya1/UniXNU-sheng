@@ -22,6 +22,7 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __att
 extern "C" int sheng_fw_open(const char *, void **, uint64_t *) __attribute__((weak_import));
 extern "C" int sheng_fw_read(void *, uint64_t, void *, size_t) __attribute__((weak_import));
 extern "C" void sheng_fw_close(void *) __attribute__((weak_import));
+extern "C" volatile int native_gpu_addon_stage;
 
 namespace {
 constexpr uint64_t kDefaultPa = 0xd1000000ULL;
@@ -225,6 +226,13 @@ int rpcInvoke(int32_t client_id, uint32_t handle, uint32_t sc, const FastrpcArg 
 bool loadSensorsTar(const char *path) {
     if (!sheng_fw_open || !sheng_fw_read || !sheng_fw_close) return false;
     for (;;) {
+        if (__atomic_load_n(&native_gpu_addon_stage, __ATOMIC_ACQUIRE) < 1) {
+            IOLockLock(gLock);
+            gStats.error = -EAGAIN;
+            IOLockUnlock(gLock);
+            IOSleep(1000);
+            continue;
+        }
         void *h = nullptr;
         uint64_t sz = 0;
         const int rc = sheng_fw_open(path, &h, &sz);
@@ -301,12 +309,16 @@ void sensorsPdThread(void *, wait_result_t) {
 
     while (!__atomic_load_n(&gLinkUp, __ATOMIC_ACQUIRE)) waitEvent(2000u);
 
-    /* Let BSD mount root /Data (/private/var) before touching vnode_open. */
-    IOSleep(5000);
-
     IOLockLock(gLock);
     gStats.stage = StWaitTar;
+    gStats.error = -EAGAIN;
     IOLockUnlock(gLock);
+
+    /* Never touch VFS/vnode_open before /Data and GPU addon overlays are mounted (see VideoProbe/WifiFirmware). */
+    while (__atomic_load_n(&native_gpu_addon_stage, __ATOMIC_ACQUIRE) < 1) {
+        IOSleep(1000);
+    }
+    IOSleep(3000);
 
     if (!loadSensorsTar("/private/var/firmware/sensors.tar")) return;
 
