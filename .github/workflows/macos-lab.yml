@@ -135,13 +135,6 @@ jobs:
       - name: Prepare macos-26-intel environment
         if: runner.arch == 'X64'
         run: |
-          df -h /
-          for x in /Applications/Xcode_*.app; do
-            case "$x" in
-              /Applications/Xcode_26.6.app|/Applications/Xcode_26.6.0.app) ;;
-              *) [ -d "$x" ] && [ ! -L "$x" ] && sudo rm -rf "$x" ;;
-            esac
-          done
           if [ ! -e /opt/homebrew ] && [ -d /usr/local ]; then
             sudo mkdir -p /opt
             sudo ln -s /usr/local /opt/homebrew
