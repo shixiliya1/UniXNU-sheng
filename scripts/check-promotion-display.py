@@ -87,6 +87,16 @@ def check_driver_patch(orig_path: Path, patched_out: Path | None = None) -> None
     assert b1 == 0, f"Unbalanced braces after patch: {b1}"
     assert if1 == 0, f"Unbalanced #if/#endif after patch: {if1}"
     assert mod.MARKER in patched_src
+    for required in (
+        '"SupportsVariableRefreshRate"',
+        '"MinimumVariableRefreshRate"',
+        '"MaximumVariableRefreshRate"',
+        "(uint64_t)refreshModes[0].minHz<<16",
+        "(uint64_t)refreshModes[0].maxHz<<16",
+    ):
+        assert required in patched_src, f"Missing VRR attribute token in patched output: {required}"
+    assert "kDisplayTimingID" not in patched_src, "Unused kDisplayTimingID should be removed"
+    assert '"DPTimingModeId",activeTimingID,32' in patched_src, "Expected activeTimingID to be used in setDigitalOutMode"
     print(
         f"NativeLegacyDisplay.cpp patch OK (virtual={v1}, override={o1}, "
         f"braces balanced, idempotent, saved to {work_path})"

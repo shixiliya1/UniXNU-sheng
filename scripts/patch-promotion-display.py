@@ -161,7 +161,7 @@ PATCHES: list[tuple[str, str, str]] = [
         """    bool publishDisplayAttributes(uint32_t width,uint32_t height) {
         initRefreshModes();
         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
-        OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
+        OSDictionary *attributes=OSDictionary::withCapacity(20),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
         OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(refreshModeCount?refreshModeCount:1),*timingColors=OSArray::withCapacity(1);
         bool done=false;
@@ -202,6 +202,10 @@ PATCHES: list[tuple[str, str, str]] = [
                !putNumber(attributes,"ContinuousFrequencySupport",3) ||
                !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
                !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
+            const bool vrr=!refreshModes[0].fixed && refreshModes[0].minHz<refreshModes[0].maxHz;
+            if(!attributes->setObject("SupportsVariableRefreshRate",vrr?kOSBooleanTrue:kOSBooleanFalse))break;
+            if(vrr && (!putNumber(attributes,"MinimumVariableRefreshRate",(uint64_t)refreshModes[0].minHz<<16) ||
+                       !putNumber(attributes,"MaximumVariableRefreshRate",(uint64_t)refreshModes[0].maxHz<<16)))break;
             uint32_t pitch=0;
             if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
                 // Dot pitch in dots per inch; image size in centimetres.
@@ -239,7 +243,7 @@ PATCHES: list[tuple[str, str, str]] = [
         activeMinHz=mode->minHz;
         activeRefreshFixed=mode->fixed;
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",activeTimingID,32);
         native_legacy_set_refresh_properties(this);
         return kIOReturnSuccess;
     }""",
