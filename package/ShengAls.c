@@ -4,6 +4,7 @@
 #include "ShengAls.h"
 
 extern void sheng_backlight_als_sample(uint32_t milli_lux) __attribute__((weak_import));
+extern void sheng_als_hid_sample(uint32_t milli_lux) __attribute__((weak_import));
 
 static ShengAlsState gAls;
 
@@ -527,8 +528,10 @@ void sheng_als_on_qrtr_data(void *context, QcomQrtr *q, uint32_t port, uint32_t 
             __atomic_fetch_add(&gAls.err_cnt, 1u, __ATOMIC_RELAXED);
         }
     }
-    if (got_sample && sheng_backlight_als_sample) {
-        sheng_backlight_als_sample(__atomic_load_n(&gAls.last_millilux, __ATOMIC_RELAXED));
+    if (got_sample) {
+        const uint32_t mlux = __atomic_load_n(&gAls.last_millilux, __ATOMIC_RELAXED);
+        if (sheng_backlight_als_sample) sheng_backlight_als_sample(mlux);
+        if (sheng_als_hid_sample) sheng_als_hid_sample(mlux);
     }
 }
 

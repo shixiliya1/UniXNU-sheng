@@ -128,6 +128,7 @@ extern size_t sheng_fastrpc_diag_text(char *, size_t) __attribute__((weak_import
 extern size_t sheng_als_diag_text(char *, size_t) __attribute__((weak_import));
 extern volatile uint32_t native_autobrightness_enabled __attribute__((weak_import));
 extern volatile int32_t native_als_bl_stats[6] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_qrtr_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   enum {kCap = 4096};
@@ -199,11 +200,18 @@ static int unixnu_als SYSCTL_HANDLER_ARGS {
   if (&native_als_bl_stats && at + 16 < sizeof text) {
     const volatile int32_t *b = native_als_bl_stats;
     const uint32_t en = &native_autobrightness_enabled
-                            ? (__atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) ? 1u : 0u)
+                            ? __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED)
                             : 0u;
     int n = snprintf(text + at, sizeof text - at,
                      "als-bl: auto=%u curve=%d bias=%d target=%d applied=%d manual=%d mlux=%d\n",
                      en, b[0], b[1], b[2], b[3], b[4], b[5]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_als_hid_stats && at + 16 < sizeof text) {
+    const volatile int32_t *h = native_als_hid_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "als-hid: st=%d open=%d copy=%d disp=%d setp=%d ri=%d lux=%d err=%d\n",
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (!at) return ENOTSUP;
@@ -216,14 +224,16 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
 static int unixnu_autobrightness SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&native_autobrightness_enabled) return ENOTSUP;
-  int val = __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) ? 1 : 0;
+  int val = (int)__atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED);
   int error = sysctl_handle_int(oidp, &val, 0, req);
   if (error || !req->newptr) return error;
-  __atomic_store_n(&native_autobrightness_enabled, val ? 1u : 0u, __ATOMIC_RELEASE);
+  if (val < 0) val = 0;
+  if (val > 2) val = 2;
+  __atomic_store_n(&native_autobrightness_enabled, (uint32_t)val, __ATOMIC_RELEASE);
   return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_autobrightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-            unixnu_autobrightness, "I", "Enable (1) or disable (0) ADSP ambient light auto-brightness");
+            unixnu_autobrightness, "I", "Auto-brightness mode: 0=off, 1=force kernel, 2=yield to CoreBrightness");
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"

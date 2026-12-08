@@ -882,6 +882,241 @@ if MACOS:
     compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ())
     input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o']
     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+# macOS: native IOHIDEventService Ambient Light Sensor (ShengAlsService.cpp), bound to IOHIDFamily's IOHIDEventService in the
+# decompressed macOS kernelcache (the vtable, instance size, ptrauth diversities and ambientLightSensorEvent factory are extracted directly).
+if MACOS:
+    ALS_OUT = board_dir / 'als-service'
+    ALS_OUT.mkdir(parents=True, exist_ok=True)
+    kc_path = next((Path(p) for p in (
+        os.environ.get('UNIXNU_KERNELCACHE'),
+        str(ROOT / f'out/ipsw/{BUILD}/kernelcache.decompressed'),
+        str(ROOT.parents[3] / f'ipsw/{BUILD}/kernelcache.decompressed'),
+    ) if p and Path(p).is_file()), None)
+    require(kc_path is not None, f'kernelcache.decompressed not found for {BUILD}; run unixnu ipsw KernelCache')
+    require(sha(kc_path) == abi['kernelcache_sha256'], f'{kc_path}: kernelcache SHA-256 mismatch')
+    from kc_image import Image as KcImage
+    kc_raw = kc_path.read_bytes()
+    kc_cache = KcImage(kc_raw)
+    kc_fixups = kc_cache.fixups()
+    hid_sym_by_name, hid_sym_by_addr, all_sym_sites = {}, {}, set()
+    for entry_id, (_, entry_at) in kc_cache.entries.items():
+        for addr, names in KcImage(kc_raw, entry_at).symbols().items():
+            all_sym_sites.add(addr)
+            if entry_id == 'com.apple.iokit.IOHIDFamily':
+                hid_sym_by_addr.setdefault(addr, []).extend(names)
+                for sym_name in names:
+                    hid_sym_by_name[sym_name] = addr
+    es_vtable = hid_sym_by_name['__ZTV17IOHIDEventService'] + 16
+    es_slots = []
+    while True:
+        site = es_vtable + 8 * len(es_slots)
+        ptr = kc_fixups.get(site)
+        if not ptr or not ptr[1] or (es_slots and site in all_sym_sites):
+            break
+        es_slots.append((ptr[0], ptr[3]))
+    require(len(es_slots) > BASE, f'IOHIDEventService vtable too short ({len(es_slots)} <= {BASE})')
+    meta_ctor = hid_sym_by_name['__ZN17IOHIDEventService9MetaClassC2Ev']
+    meta_code = KcImage(kc_raw, kc_cache.entries['com.apple.iokit.IOHIDFamily'][1]).read(meta_ctor, 128)
+    es_instance_size = None
+    for off in range(0, len(meta_code), 4):
+        word = struct.unpack_from('<I', meta_code, off)[0]
+        if word & 0xffe0001f == 0x52800003:
+            es_instance_size = (word >> 5) & 0xffff
+            break
+    require(es_instance_size is not None, 'IOHIDEventService instance size not found in MetaClassC2Ev')
+    als_event_sym = '__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj'
+    if als_event_sym not in hid_sym_by_name:
+        candidates = [n for n in hid_sym_by_name if 'ambientLightSensorEvent' in n]
+        require(False, f'{als_event_sym} missing in IOHIDFamily (found: {candidates})')
+    es_bindings = {sym_name: hid_sym_by_name[sym_name] + slide for sym_name in (
+        '__ZN17IOHIDEventServiceC2EPK11OSMetaClass',
+        '__ZN17IOHIDEventServiceD2Ev',
+        '__ZN17IOHIDEventService10gMetaClassE',
+        '__ZTV17IOHIDEventService',
+    )}
+    for sym_name, addr in hid_sym_by_name.items():
+        if ('17IOHIDEventService' in sym_name or sym_name == als_event_sym) and '_os_log' not in sym_name and '.cold' not in sym_name:
+            es_bindings.setdefault(sym_name, addr + slide)
+    es_service_overrides = [
+        ('free', 'void free() override;'),
+        ('handleOpen', 'bool handleOpen(IOService *client, IOOptionBits options, void *argument) override;'),
+        ('handleClose', 'void handleClose(IOService *client, IOOptionBits options) override;'),
+        ('handleIsOpen', 'bool handleIsOpen(const IOService *client) const override;'),
+        ('init', 'bool init(OSDictionary *properties = nullptr) override;'),
+        ('start', 'bool start(IOService *provider) override;'),
+        ('stop', 'void stop(IOService *provider) override;'),
+        ('matchPropertyTable', 'bool matchPropertyTable(OSDictionary *table, SInt32 *score) override;'),
+        ('setProperties', 'IOReturn setProperties(OSObject *properties) override;'),
+        ('newUserClient', 'IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;'),
+        ('close', 'void close(IOService *forClient, IOOptionBits options = 0) override;'),
+        ('message', 'IOReturn message(UInt32 type, IOService *provider, void *argument) override;'),
+    ]
+    base_names_in_hid = {sym for target, _ in es_slots[2:BASE] for sym in hid_sym_by_addr.get(target, []) if '17IOHIDEventService' in sym}
+    als_named_slots = [
+        ('11handleStartEP9IOService', 'virtual bool handleStart(IOService *provider);', 'handleStart'),
+        ('10handleStopEP9IOService', 'virtual void handleStop(IOService *provider);', 'handleStop'),
+        ('12getTransportEv', 'virtual OSString *getTransport();', 'getTransport'),
+        ('13getLocationIDEv', 'virtual UInt32 getLocationID();', 'getLocationID'),
+        ('11getVendorIDEv', 'virtual UInt32 getVendorID();', 'getVendorID'),
+        ('12getProductIDEv', 'virtual UInt32 getProductID();', 'getProductID'),
+        ('15getManufacturerEv', 'virtual OSString *getManufacturer();', 'getManufacturer'),
+        ('10getProductEv', 'virtual OSString *getProduct();', 'getProduct'),
+        ('17getReportIntervalEv', 'virtual UInt32 getReportInterval();', 'getReportInterval'),
+        ('13dispatchEventEP10IOHIDEventj', 'virtual void dispatchEvent(IOHIDEvent *event, IOOptionBits options = 0);', 'dispatchEvent'),
+        ('19getPrimaryUsagePageEv', 'virtual UInt32 getPrimaryUsagePage();', 'getPrimaryUsagePage'),
+        ('15getPrimaryUsageEv', 'virtual UInt32 getPrimaryUsage();', 'getPrimaryUsage'),
+        ('9copyEventE', 'virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = nullptr, IOOptionBits options = 0);', 'copyEvent'),
+        ('17copyMatchingEventEP12OSDictionary', 'virtual IOHIDEvent *copyMatchingEvent(OSDictionary *matching);', 'copyMatchingEvent'),
+        ('22setPropertiesForClientEP8OSObjectPv', 'virtual IOReturn setPropertiesForClient(OSObject *properties, void *clientContext);', 'setPropertiesForClient'),
+    ]
+    es_slot_decl = {}
+    als_found_labels = set()
+    hid_event_type_enum = None
+    opaque_requests = []
+    for slot_idx in range(BASE, len(es_slots)):
+        target, div = es_slots[slot_idx]
+        syms = hid_sym_by_addr.get(target, [])
+        matched = None
+        for marker, decl, label in als_named_slots:
+            matching_sym = next((s for s in syms if '17IOHIDEventService' in s and marker in s), None)
+            if matching_sym:
+                matched = (decl, label, matching_sym)
+                break
+        if matched:
+            decl, label, matching_sym = matched
+            es_slot_decl[slot_idx] = decl
+            als_found_labels.add(label)
+            if label == 'copyEvent':
+                hid_event_type_enum = '14IOHIDEventType' in matching_sym
+        else:
+            opaque_requests.append((slot_idx, div))
+    for req_label in ('handleStart', 'handleStop', 'getTransport', 'getLocationID', 'getVendorID', 'getProductID',
+                      'getManufacturer', 'getProduct', 'getReportInterval', 'dispatchEvent', 'getPrimaryUsagePage',
+                      'getPrimaryUsage', 'copyEvent'):
+        require(req_label in als_found_labels, f'IOHIDEventService::{req_label} slot not found in {BUILD} IOHIDFamily')
+    require(hid_event_type_enum is not None, 'copyEvent parameter mangling undetermined')
+    opaque_c = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
+#define ROUND do { v0 += v1; v1 = ROTL(v1, 13); v1 ^= v0; v0 = ROTL(v0, 32); v2 += v3; v3 = ROTL(v3, 16); v3 ^= v2; \
+  v0 += v3; v3 = ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = ROTL(v1, 17); v1 ^= v2; v2 = ROTL(v2, 32); } while (0)
+static const uint8_t K[16] = {0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79, 0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4};
+static uint64_t le64(const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; i--) v = v << 8 | p[i]; return v; }
+static unsigned disc(const char *s) {
+  size_t n = strlen(s); const uint8_t *in = (const uint8_t *)s;
+  uint64_t k0 = le64(K), k1 = le64(K + 8);
+  uint64_t v0 = 0x736f6d6570736575ULL ^ k0, v1 = 0x646f72616e646f6dULL ^ k1, v2 = 0x6c7967656e657261ULL ^ k0, v3 = 0x7465646279746573ULL ^ k1;
+  size_t full = n & ~(size_t)7;
+  for (size_t i = 0; i < full; i += 8) { uint64_t m = le64(in + i); v3 ^= m; ROUND; ROUND; v0 ^= m; }
+  uint64_t b = (uint64_t)n << 56;
+  for (size_t i = 0; i < (n & 7); i++) b |= (uint64_t)in[full + i] << (8 * i);
+  v3 ^= b; ROUND; ROUND; v0 ^= b; v2 ^= 0xff; ROUND; ROUND; ROUND; ROUND;
+  return (unsigned)((v0 ^ v1 ^ v2 ^ v3) % 0xffff + 1);
+}
+int main(void) {
+  unsigned slot, want, n;
+  char name[128], mangled[256];
+  while (scanf("%u %x", &slot, &want) == 2) {
+    for (n = 100000; n < 1000000; n++) {
+      snprintf(name, sizeof name, "opaque%u_%u", slot, n);
+      snprintf(mangled, sizeof mangled, "_ZN17IOHIDEventService%zu%sEv", strlen(name), name);
+      if (disc(mangled) == want) break;
+    }
+    if (n == 1000000) return 1;
+    printf("%s\n", name);
+  }
+  return 0;
+}
+'''
+    opaque_src, opaque_bin = ALS_OUT / 'opaque_search.c', ALS_OUT / 'opaque_search'
+    opaque_src.write_text(opaque_c)
+    run(['xcrun', 'clang', '-O2', '-o', opaque_bin, opaque_src])
+    opaque_in = ''.join(f'{slot_idx} {div:x}\n' for slot_idx, div in opaque_requests)
+    opaque_names_out = subprocess.run([str(opaque_bin)], input=opaque_in, capture_output=True, text=True, check=True).stdout.split()
+    require(len(opaque_names_out) == len(opaque_requests), 'IOHIDEventService opaque name search failed')
+    for (slot_idx, div), op_name in zip(opaque_requests, opaque_names_out):
+        require(discriminator(f'_ZN17IOHIDEventService{len(op_name)}{op_name}Ev') == div, f'slot {slot_idx} opaque hash mismatch')
+        es_slot_decl[slot_idx] = f'virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void {op_name}();'
+    als_header = [
+        '// Generated from kernelcache IOHIDEventService ABI; opaque private storage only.',
+        '#pragma once',
+        '#include <IOKit/IOService.h>',
+        '#include <IOKit/IOUserClient.h>',
+        f'#define SHENG_ALS_HAS_COPY_MATCHING_EVENT {1 if "copyMatchingEvent" in als_found_labels else 0}',
+        f'#define SHENG_ALS_HAS_SET_PROPERTIES_FOR_CLIENT {1 if "setPropertiesForClient" in als_found_labels else 0}',
+    ]
+    if hid_event_type_enum:
+        als_header.append('enum IOHIDEventType : uint32_t { kIOHIDEventTypeAmbientLightSensor = 12 };')
+    else:
+        als_header.append('typedef uint32_t IOHIDEventType;')
+        als_header.append('static constexpr uint32_t kIOHIDEventTypeAmbientLightSensor = 12;')
+    als_header += [
+        'class IOHIDEvent : public OSObject {};',
+        'extern "C" IOHIDEvent *sheng_hid_als_event(uint64_t timestamp, uint32_t level, uint32_t ch0, uint32_t ch1, uint32_t ch2, uint32_t ch3, uint32_t options);',
+        'class IOHIDEventService : public IOService {',
+        ' OSDeclareAbstractStructors(IOHIDEventService)',
+        f' unsigned char originalPrivate[{es_instance_size} - sizeof(IOService)];',
+        'public:',
+    ]
+    for method_name, method_decl in es_service_overrides:
+        if any(f'{len(method_name)}{method_name}' in sym for sym in base_names_in_hid):
+            als_header.append(f' {method_decl}')
+    for slot_idx in range(BASE, len(es_slots)):
+        als_header.append(f' {es_slot_decl[slot_idx]}')
+    als_header += [
+        '};',
+        f'static_assert(sizeof(IOHIDEventService) == {es_instance_size}, "IOHIDEventService instance size of kernelcache");',
+    ]
+    (ALS_OUT / 'OriginalHIDEventServiceABI.h').write_text('\n'.join(als_header) + '\n')
+    compile_cpp(KITS / 'ShengAlsService.cpp', ALS_OUT / 'ShengAlsService.o', ('-I', str(ALS_OUT)))
+    als_raw = (ALS_OUT / 'ShengAlsService.o').read_bytes()
+    als_found = object_symbols(als_raw)
+    als_vt = '__ZTV15ShengAlsService'
+    als_own = ('__ZN15ShengAlsService', '__ZNK15ShengAlsService')
+    als_entries = object_vtable(als_raw, als_found, als_vt, len(es_slots) + 1)
+    require(all(als_entries[:len(es_slots)]) and not als_entries[len(es_slots)],
+            f'{als_vt}: exactly the {len(es_slots)} IOHIDEventService entries')
+    for i, (name, word) in enumerate(als_entries[:len(es_slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == es_slots[i][1],
+                f'{als_vt} slot {i} ({name}) signed with the original diversity {es_slots[i][1]:#x}')
+        if name.startswith(als_own):
+            continue
+        if '17IOHIDEventService' in name:
+            require(es_slots[i][0] != PURE_TARGET, f'{als_vt} slot {i}: the abstract original slot is implemented')
+            require(es_bindings.setdefault(name, es_slots[i][0] + slide) == es_slots[i][0] + slide,
+                    f'{als_vt} slot {i} ({name}) is the original entry')
+        else:
+            require(i < BASE, f'{als_vt} slot {i} ({name}) is a kernel method within the IOService slots')
+            if i not in (0, 1, 7):
+                hid_base = [s for s in hid_sym_by_addr.get(es_slots[i][0], []) if '17IOHIDEventService' in s]
+                require(not hid_base, f'{als_vt} slot {i} ({name}) missed IOHIDEventService override {hid_base}')
+    als_used = {n for n, _, k in als_found if k == 1 and ('17IOHIDEventService' in n or '10IOHIDEvent' in n)}
+    missing_als = sorted(als_used - set(es_bindings))
+    require(not missing_als, f'ALS imports bound to the collection: {missing_als}')
+    als_used |= {e[0] for e in als_entries[:len(es_slots)] if not e[0].startswith(als_own) and '17IOHIDEventService' in e[0]}
+    als_used.add(als_event_sym)
+    als_text = f'.text\n.p2align 2\n.globl _sheng_hid_als_event\n_sheng_hid_als_event:\n bti c\n b {als_event_sym}.original\n'
+    als_addresses = ''
+    for sym_name in sorted(als_used):
+        va = es_bindings[sym_name]
+        if sym_name.endswith('10gMetaClassE') or sym_name.startswith('__ZTV'):
+            als_addresses += f'.globl {sym_name}\n.set {sym_name}, {va:#x}\n'
+        else:
+            als_addresses += f'.globl {sym_name}.original\n.set {sym_name}.original, {va:#x}\n'
+            if sym_name != als_event_sym:
+                als_text += f'.globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n'
+    (ALS_OUT / 'als-bindings.S').write_text(als_text)
+    (ALS_OUT / 'als-addresses.S').write_text(als_addresses)
+    for stem in ('als-bindings', 'als-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ALS_OUT / (stem + '.S'), '-o', ALS_OUT / (stem + '.o')])
+    als_late = ALS_OUT / 'ShengAlsService.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsService.cpp',
+         ALS_OUT / 'ShengAlsService.o', als_late])
+    input_objects += [als_late, ALS_OUT / 'als-bindings.o', ALS_OUT / 'als-addresses.o']
+    print(f'ALS HID: {len(als_used)} original bindings, {als_vt} matches the original {len(es_slots)} diversities (size {es_instance_size:#x})')
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -910,7 +1145,8 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'QcomDevAuth.cpp', 'QcomTeeWire.h', 'TouchLid.h', 'LidClamshell.h', 'ShengSleep.cpp', 'ShengSleep.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if MACOS:
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-                KITS / 'SoftwareAesProbe.cpp', Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+                KITS / 'SoftwareAesProbe.cpp', Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json'),
+                KITS / 'ShengAlsService.cpp']
 sources += [keyboard_firmware]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 

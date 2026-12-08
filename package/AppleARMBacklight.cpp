@@ -47,8 +47,13 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern "C" {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+volatile uint32_t native_autobrightness_enabled = 2;
+#else
 volatile uint32_t native_autobrightness_enabled = 1;
+#endif
 volatile int32_t native_als_bl_stats[6];
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 }
 
 namespace {
@@ -92,6 +97,17 @@ IOTimerEventSource *volatile gAlsTimer;
 uint32_t shownFrames(bool &counted) {
     counted = &native_legacy_swapstat != nullptr;
     return counted ? native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10] : 0;
+}
+bool kernelAutoBrightnessActive() {
+    const uint32_t mode = __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED);
+    if (mode == 0u) return false;
+    if (mode == 1u) return true;
+    if (&native_als_hid_stats != nullptr && native_als_hid_stats[0] == 3 &&
+        (__atomic_load_n(&native_als_hid_stats[1], __ATOMIC_RELAXED) > 0 ||
+         __atomic_load_n(&native_als_hid_stats[2], __ATOMIC_RELAXED) > 0)) {
+        return false;
+    }
+    return true;
 }
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -249,7 +265,7 @@ class ShengBacklight : public IOService {
             const uint32_t goal = (uint32_t)(request >> 16) & 0xffffu;
             const uint32_t ms = (uint32_t)request & 0xffffu;
             self->alsPendingActive = false;
-            if (goal > 0u && self->alsHasSample && __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) != 0u) {
+            if (goal > 0u && self->alsHasSample && kernelAutoBrightnessActive()) {
                 const uint32_t userNits = (milliNitsForLevel(goal) + 500u) / 1000u;
                 int32_t bias = (int32_t)userNits - (int32_t)self->alsLastCurveNits;
                 if (bias < -250) bias = -250;
@@ -275,7 +291,7 @@ class ShengBacklight : public IOService {
         const bool asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0;
         if (!alsHasSample || asleep) { alsPendingActive = false; return; }
         if (!published ||
-            __atomic_load_n(&native_autobrightness_enabled, __ATOMIC_RELAXED) == 0u ||
+            !kernelAutoBrightnessActive() ||
             __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u ||
             level == 0u || to == 0u) {
             alsPendingActive = false;
@@ -698,9 +714,15 @@ extern "C" void sheng_backlight_als_sample(uint32_t milli_lux) {
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).
 // The service starts with the engines' level reads in flight and publishes itself when they are answered.
 extern "C" void sheng_backlight_start(void) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    uint32_t als = 2;
+    if (!PE_parse_boot_argn("als", &als, sizeof als)) als = 2;
+    __atomic_store_n(&native_autobrightness_enabled, als > 2u ? 2u : als, __ATOMIC_RELEASE);
+#else
     uint32_t als = 1;
     PE_parse_boot_argn("als", &als, sizeof als);
     __atomic_store_n(&native_autobrightness_enabled, als ? 1u : 0u, __ATOMIC_RELEASE);
+#endif
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;
     wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);
