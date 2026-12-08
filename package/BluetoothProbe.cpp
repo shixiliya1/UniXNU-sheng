@@ -67,6 +67,10 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     uint8_t loop_rx[16];unsigned loop_length;
+    struct EdlWait { uint16_t handle; uint64_t deadline; bool active; };
+    EdlWait edl_wait[8];
+    uint16_t acl_remain, acl_offset;
+    bool acl_check_l2cap;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
 constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
@@ -168,7 +172,112 @@ size_t rxBytes(void *,const uint8_t *bytes,size_t n) {
     }
     bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);
 }
-size_t nativeRx(void *,const uint8_t *bytes,size_t n){return qbt_transport_receive(bytes,(uint32_t)n);}
+void edlClearAll() {
+    for (unsigned i = 0; i < 8; i++) bt.edl_wait[i].active = false;
+    bt.acl_remain = 0;
+    bt.acl_offset = 0;
+    bt.acl_check_l2cap = false;
+}
+void edlCancel(uint16_t handle) {
+    for (unsigned i = 0; i < 8; i++) {
+        if (bt.edl_wait[i].active && bt.edl_wait[i].handle == handle) bt.edl_wait[i].active = false;
+    }
+}
+void edlArm(uint16_t handle, uint64_t now) {
+    edlCancel(handle);
+    unsigned slot = 0;
+    uint64_t oldest = UINT64_MAX;
+    bool found = false;
+    for (unsigned i = 0; i < 8; i++) {
+        if (!bt.edl_wait[i].active) { slot = i; found = true; break; }
+        if (bt.edl_wait[i].deadline < oldest) { oldest = bt.edl_wait[i].deadline; slot = i; }
+    }
+    (void)found;
+    bt.edl_wait[slot].handle = handle;
+    bt.edl_wait[slot].deadline = now + 600000000ULL;
+    bt.edl_wait[slot].active = true;
+}
+void edlService(uint64_t now) {
+    if (!bt.powered || !bt.service) return;
+    for (unsigned i = 0; i < 8; i++) {
+        if (!bt.edl_wait[i].active || now < bt.edl_wait[i].deadline) continue;
+        const uint16_t h = bt.edl_wait[i].handle;
+        const uint8_t ev[14] = {
+            0x04, 0x3e, 0x0b, 0x07,
+            (uint8_t)(h & 0xffu), (uint8_t)((h >> 8) & 0x0fu),
+            0x1b, 0x00, 0x48, 0x01, 0x1b, 0x00, 0x48, 0x01
+        };
+        if (qbt_transport_receive(ev, sizeof ev) == sizeof ev) {
+            bt.edl_wait[i].active = false;
+            printf("[bluetooth] synthesized LE Data Length Change (27/328) for handle 0x%04x\n", h);
+        }
+    }
+}
+uint64_t edlDeadline() {
+    uint64_t soonest = UINT64_MAX;
+    for (unsigned i = 0; i < 8; i++) {
+        if (bt.edl_wait[i].active && bt.edl_wait[i].deadline < soonest) soonest = bt.edl_wait[i].deadline;
+    }
+    return soonest;
+}
+size_t nativeRx(void *,const uint8_t *bytes,size_t n) {
+    if (!bytes || !n) return 0;
+    if (bt.acl_remain > 0) {
+        size_t taken = 0;
+        if (bt.acl_check_l2cap && bt.acl_offset == 0 && n == 16 &&
+            bytes[0] == 0x0c && bytes[1] == 0x00 && bytes[2] == 0x05 && bytes[3] == 0x00 &&
+            bytes[4] == 0x12 && bytes[6] == 0x08 && bytes[7] == 0x00) {
+            const uint16_t lat = (uint16_t)(bytes[12] | ((uint16_t)bytes[13] << 8));
+            if (lat > 30u) {
+                uint8_t patched[16];
+                memcpy(patched, bytes, sizeof patched);
+                patched[12] = 30u;
+                patched[13] = 0u;
+                printf("[bluetooth] clamped L2CAP BLE latency %u -> 30\n", lat);
+                taken = qbt_transport_receive(patched, sizeof patched);
+            } else {
+                taken = qbt_transport_receive(bytes, (uint32_t)n);
+            }
+        } else {
+            taken = qbt_transport_receive(bytes, (uint32_t)n);
+        }
+        bt.acl_offset = (uint16_t)(bt.acl_offset + (uint16_t)taken);
+        bt.acl_remain = (taken < bt.acl_remain) ? (uint16_t)(bt.acl_remain - (uint16_t)taken) : 0;
+        if (!bt.acl_remain) bt.acl_check_l2cap = false;
+        return taken;
+    }
+    if (n == 5 && bytes[0] == 0x02) {
+        const uint16_t hf = (uint16_t)(bytes[1] | ((uint16_t)bytes[2] << 8));
+        const uint16_t acl_len = (uint16_t)(bytes[3] | ((uint16_t)bytes[4] << 8));
+        const size_t taken = qbt_transport_receive(bytes, (uint32_t)n);
+        if (taken == 5) {
+            bt.acl_remain = acl_len;
+            bt.acl_offset = 0;
+            bt.acl_check_l2cap = (((hf >> 12) & 0x3u) == 2u && acl_len == 16u);
+        }
+        return taken;
+    }
+    if (n >= 4 && bytes[0] == 0x04) {
+        if (n >= 9 && bytes[1] == 0x0e && bytes[4] == 0x22 && bytes[5] == 0x20 && bytes[6] == 0x00) {
+            edlArm((uint16_t)((bytes[7] | ((uint16_t)bytes[8] << 8)) & 0x0fffu), nowNs(nullptr));
+        } else if (n >= 6 && bytes[1] == 0x3e && bytes[3] == 0x07) {
+            edlCancel((uint16_t)((bytes[4] | ((uint16_t)bytes[5] << 8)) & 0x0fffu));
+        } else if (n >= 6 && bytes[1] == 0x05) {
+            edlCancel((uint16_t)((bytes[4] | ((uint16_t)bytes[5] << 8)) & 0x0fffu));
+        } else if (n == 14 && bytes[1] == 0x3e && bytes[2] == 0x0b && bytes[3] == 0x06) {
+            const uint16_t lat = (uint16_t)(bytes[10] | ((uint16_t)bytes[11] << 8));
+            if (lat > 30u) {
+                uint8_t patched[14];
+                memcpy(patched, bytes, sizeof patched);
+                patched[10] = 30u;
+                patched[11] = 0u;
+                printf("[bluetooth] clamped HCI BLE latency %u -> 30\n", lat);
+                return qbt_transport_receive(patched, sizeof patched);
+            }
+        }
+    }
+    return qbt_transport_receive(bytes, (uint32_t)n);
+}
 size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}
 bool drained(void *){return bt.gated || qbt_geni_drained(&bt.geni);}
 int flow(void *,bool enabled){qbt_geni_set_flow(&bt.geni,enabled);return 0;}
@@ -405,6 +514,7 @@ int powerOn() {
 }
 int powerOff() {
     if(!bt.powered)return 0;
+    edlClearAll();
     qbt_set_service(bt.core,false);bt.service=false;
     int e=0;
     if(bt.geni.state!=QBT_GENI_OFF) {
@@ -466,11 +576,12 @@ void worker(void *,wait_result_t) {
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
-            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            if(active!=bt.service){if(!active)edlClearAll();qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
             qbt_step(bt.core);
+            edlService(nowNs(nullptr));
             struct qbt_info info;qbt_get_info(bt.core,&info);
             if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
                 int error=info.state==3?info.error:bt.geni.error;
@@ -505,7 +616,8 @@ void worker(void *,wait_result_t) {
         }
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
         uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
-        if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+        uint64_t edl=bt.powered && bt.service?edlDeadline():UINT64_MAX;
+        if(geni<deadline)deadline=geni;if(edl<deadline)deadline=edl;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }
