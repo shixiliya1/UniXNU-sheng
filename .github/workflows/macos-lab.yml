@@ -140,6 +140,15 @@ jobs:
             sudo ln -s /usr/local /opt/homebrew
           fi
           rm -rf UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+          for bt in UniXNU/out/feeds/mu_basecore-*/BaseTools/Source/C; do
+            if [ -d "$bt" ]; then
+              make -C "$bt" cleanall || make -C "$bt" clean || true
+              rm -rf "$bt/bin" "$bt/libs"
+              find "$bt" -name '*.o' -delete
+              make -C "$bt" -j"$(sysctl -n hw.ncpu)"
+              file "$bt/bin/GenFw" "$bt/bin/TianoCompress"
+            fi
+          done
           df -h /
       - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10 carrier + VFX Reflection)
         run: |
