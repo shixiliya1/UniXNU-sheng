@@ -14,6 +14,11 @@ MARKER = "NATIVE_LEGACY_PROMOTION_PATCHED"
 
 PATCHES: list[tuple[str, str, str]] = [
     (
+        "remove unused kDisplayTimingID",
+        "static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;",
+        "static constexpr uint64_t kDisplayColorID=100;",
+    ),
+    (
         "member refresh mode state & helpers",
         "    unsigned vsyncHz=0;\n    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;",
         """    unsigned vsyncHz=0;
