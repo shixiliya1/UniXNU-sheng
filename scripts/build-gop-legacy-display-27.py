@@ -1099,7 +1099,7 @@ int main(void) {
     require(not missing_als, f'ALS imports bound to the collection: {missing_als}')
     als_used |= {e[0] for e in als_entries[:len(es_slots)] if not e[0].startswith(als_own) and '17IOHIDEventService' in e[0]}
     als_used.add(als_event_sym)
-    als_text = f'.text\n.p2align 2\n.globl _sheng_hid_als_event\n_sheng_hid_als_event:\n bti c\n b {als_event_sym}.original\n'
+    als_text = f'.text\n.p2align 2\n.globl _sheng_hid_als_event\n_sheng_hid_als_event:\n bti c\n b {als_event_sym}\n'
     als_addresses = ''
     for sym_name in sorted(als_used):
         va = es_bindings[sym_name]
@@ -1107,8 +1107,7 @@ int main(void) {
             als_addresses += f'.globl {sym_name}\n.set {sym_name}, {va:#x}\n'
         else:
             als_addresses += f'.globl {sym_name}.original\n.set {sym_name}.original, {va:#x}\n'
-            if sym_name != als_event_sym:
-                als_text += f'.globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n'
+            als_text += f'.globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n'
     (ALS_OUT / 'als-bindings.S').write_text(als_text)
     (ALS_OUT / 'als-addresses.S').write_text(als_addresses)
     for stem in ('als-bindings', 'als-addresses'):
