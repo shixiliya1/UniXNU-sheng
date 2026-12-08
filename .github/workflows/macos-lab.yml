@@ -509,6 +509,9 @@ jobs:
           bridge_py.write_text(bsrc.replace(b_old, b_new, 1))
           print('Registered 0097-reflection-rasterization-rate-map-data.patch in build-adreno-metal-bridge.py')
           PYTHON
+      - name: Patch NativeLegacyDisplay for compositor-layer ProMotion
+        run: |
+          python3 device/scripts/patch-promotion-display.py UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
       - name: Refresh pinned translator checkout
         run: |
           python3 - <<'PYTHON'
