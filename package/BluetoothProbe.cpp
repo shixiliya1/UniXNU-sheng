@@ -198,7 +198,7 @@ void edlArm(uint16_t handle, uint64_t now) {
     bt.edl_wait[slot].active = true;
 }
 void edlService(uint64_t now) {
-    if (!bt.powered || !bt.service) return;
+    if (!bt.powered || !bt.service || bt.acl_remain != 0) return;
     for (unsigned i = 0; i < 8; i++) {
         if (!bt.edl_wait[i].active || now < bt.edl_wait[i].deadline) continue;
         const uint16_t h = bt.edl_wait[i].handle;
@@ -258,10 +258,20 @@ size_t nativeRx(void *,const uint8_t *bytes,size_t n) {
         return taken;
     }
     if (n >= 4 && bytes[0] == 0x04) {
-        if (n >= 9 && bytes[1] == 0x0e && bytes[4] == 0x22 && bytes[5] == 0x20 && bytes[6] == 0x00) {
-            edlArm((uint16_t)((bytes[7] | ((uint16_t)bytes[8] << 8)) & 0x0fffu), nowNs(nullptr));
+        if (n >= 15 && bytes[1] == 0x3e && bytes[2] == 0x0c && bytes[3] == 0x04 && bytes[4] == 0x00) {
+            if (bytes[7] & 0x20u) {
+                const uint16_t h = (uint16_t)((bytes[5] | ((uint16_t)bytes[6] << 8)) & 0x0fffu);
+                edlArm(h, nowNs(nullptr));
+                printf("[bluetooth] armed EDL fallback for handle 0x%04x (src=features feat0=0x%02x)\n", h, bytes[7]);
+            }
+        } else if (n >= 9 && bytes[1] == 0x0e && bytes[4] == 0x22 && bytes[5] == 0x20) {
+            const uint16_t h = (uint16_t)((bytes[7] | ((uint16_t)bytes[8] << 8)) & 0x0fffu);
+            edlArm(h, nowNs(nullptr));
+            printf("[bluetooth] armed EDL fallback for handle 0x%04x (src=0x2022 st=0x%02x)\n", h, bytes[6]);
         } else if (n >= 6 && bytes[1] == 0x3e && bytes[3] == 0x07) {
-            edlCancel((uint16_t)((bytes[4] | ((uint16_t)bytes[5] << 8)) & 0x0fffu));
+            const uint16_t h = (uint16_t)((bytes[4] | ((uint16_t)bytes[5] << 8)) & 0x0fffu);
+            edlCancel(h);
+            printf("[bluetooth] real LE Data Length Change for handle 0x%04x\n", h);
         } else if (n >= 6 && bytes[1] == 0x05) {
             edlCancel((uint16_t)((bytes[4] | ((uint16_t)bytes[5] << 8)) & 0x0fffu));
         } else if (n == 14 && bytes[1] == 0x3e && bytes[2] == 0x0b && bytes[3] == 0x06) {
