@@ -938,6 +938,7 @@ if MACOS:
         if ('17IOHIDEventService' in sym_name or sym_name == als_event_sym) and '_os_log' not in sym_name and '.cold' not in sym_name:
             es_bindings.setdefault(sym_name, addr + slide)
     es_service_overrides = [
+        ('Dispatch', 'virtual kern_return_t Dispatch(const IORPC rpc) override;'),
         ('free', 'void free() override;'),
         ('handleOpen', 'bool handleOpen(IOService *client, IOOptionBits options, void *argument) override;'),
         ('handleClose', 'void handleClose(IOService *client, IOOptionBits options) override;'),
