@@ -150,7 +150,7 @@ jobs:
             fi
           done
           df -h /
-      - name: Patch AdrenoMetal for Weather (NBFunctionConstant + XR10 carrier + VFX Reflection)
+      - name: Patch AdrenoMetal for Weather and Maps (NBFunctionConstant + XR10 + VFX Reflection + Maps Resolve/Tile)
         run: |
           python3 - <<'PYTHON'
           from pathlib import Path
@@ -392,6 +392,35 @@ jobs:
                       '   // could not show it (int-089: the swap\'s surface was \'&w4a\', 8 bytes per pixel, and every swap was refused). Offscreen Metal clients',
                       '   // that require CAMetalLayer XR10 formats (Poster extensions and Weather\'s NUNIAstronomyVistaView) are explicitly allowed.',
                       '   if(!strcmp(name,"supportsExtendedXR10Formats"))value=allowExtendedXr10Client()?1:0;',
+                  ]),
+              ),
+              (
+                  '\n'.join([
+                      '     if(resolves && a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {',
+                      '      // The source is discarded, so draw into the final attachment directly.',
+                      '      out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;',
+                      '     } else {',
+                  ]),
+                  '\n'.join([
+                      '     const BOOL resolveRenderable=resolve.usage==MTLTextureUsageUnknown || (resolve.usage&MTLTextureUsageRenderTarget)!=0;',
+                      '     if(resolves && resolveRenderable && a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {',
+                      '      // The source is discarded, so draw into the final attachment directly.',
+                      '      out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;',
+                      '     } else {',
+                  ]),
+              ),
+              (
+                  ' pass.tile_width=d.tileWidth;pass.tile_height=d.tileHeight;pass.imageblock_sample_length=d.imageblockSampleLength;pass.threadgroup_memory_length=d.threadgroupMemoryLength;',
+                  ' pass.tile_width=0;pass.tile_height=0;pass.imageblock_sample_length=0;pass.threadgroup_memory_length=0;',
+              ),
+              (
+                  '\n'.join([
+                      '  encoder->_tileW=pass.tile_width?(uint32_t)pass.tile_width:fallback;',
+                      '  encoder->_tileH=pass.tile_height?(uint32_t)pass.tile_height:fallback;',
+                  ]),
+                  '\n'.join([
+                      '  encoder->_tileW=d.tileWidth?(uint32_t)d.tileWidth:fallback;',
+                      '  encoder->_tileH=d.tileHeight?(uint32_t)d.tileHeight:fallback;',
                   ]),
               ),
           ]
