@@ -1969,6 +1969,7 @@
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
+  "setBlock": 332,
   "finfoSupportIOSharedQueue": 461
  },
  "leaves": [],
@@ -1998,6 +1999,7 @@
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
+  "setBlock": "IOReturn setBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,const uint8_t *,unsigned long)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
  },
  "bindings": {
@@ -2299,9 +2301,9 @@
    "opaque331_180162",
    "Ev"
   ],
-  "opaque332": [
-   "opaque332_156573",
-   "Ev"
+  "setBlock": [
+   "opaque332_141318",
+   "EP4taskjjPKyjPKhm"
   ],
   "opaque333": [
    "opaque333_112619",

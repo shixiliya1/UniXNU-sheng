@@ -33,6 +33,7 @@ static std::condition_variable gSleepCv;
 static std::vector<std::array<uint32_t, 8>> gBusySchedule;
 static size_t gSleepCalls, gSleepPermits;
 static bool gSleepGated, gSleepWaiting;
+static void (*gStepHook)(size_t step, unsigned ms) = nullptr;
 
 struct IOLock { std::mutex mutex; };
 class IOMemoryMap {
@@ -176,6 +177,7 @@ extern "C" void IOSleep(unsigned ms) {
     } else {
         step = gSleepCalls++;
         if (step >= gBusySchedule.size()) throw StopSampler{};
+        if (gStepHook) gStepHook(step, ms);
         busy = gBusySchedule[step];
     }
     const uint64_t dtNs = static_cast<uint64_t>(ms) * 1000000;
@@ -284,6 +286,7 @@ static void checkLutCopyBounds() {
     CHECK(lut.version == SHENG_CPUFREQ_LUT_VERSION && lut.byte_size == sizeof lut);
 }
 static void cleanup() {
+    gStepHook = nullptr;
     for (IOMemoryMap *map : gMaps) delete map;
     gMaps.clear();
     if (gLock) { delete gLock; gLock = nullptr; }
@@ -825,6 +828,226 @@ static int memBcmCompletionTest() {
     return 0;
 }
 
+static int energyGovernorTest() {
+    initWindows();
+    // Leave boost-ms, frame-ms, frame-pct at 0 so PE_parse_boot_argn exercises C++ defaults (180 / 96 / 42).
+    gBootArgs = {4, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::memset((void *)native_adreno_method_stats, 0, sizeof native_adreno_method_stats);
+    std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
+    std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+    gL3Levels = {};
+    sheng_cpufreq_probe();
+    CHECK(field(lineFor(snapshot(), "l3 "), "vote_khz") == 960000);
+
+    std::vector<uint32_t> rsc(kRscSize / 4, 0);
+    rsc[0] = 3u << 16;
+    gMemBcm = {};
+    gMemBcm.rscVa = reinterpret_cast<uintptr_t>(rsc.data());
+    gMemBcm.layout = qcom_rsc_layout(rsc[0]);
+    gMemBcm.sh0 = {0x10000u, 4200000u, 8, 0, true};
+    gMemBcm.mc0 = {0x20000u, 4200000u, 8, 1, true};
+    gMemBcm.acv = {0x30000u, 1u, 1, 2, true};
+    gMemBcm.ready = true;
+    const uint32_t irqStatusIdx = (kRscTcsOffset + gMemBcm.layout.irq_status) / 4;
+    rsc[irqStatusIdx] = 1u << kRscSharedTcs;
+
+    enum Phase {
+        kIdleDecay,
+        kSporadicSubmit1,
+        kSporadicSubmit2,
+        kSporadicWait,
+        kSustainedSubmit1,
+        kSustainedSubmit2,
+        kSustainedSubmit3,
+        kCheckFraming,
+        kFrameDecayWait,
+        kPointerTrigger,
+        kCheckPointer,
+        kPointerDecayWait,
+        kSingleCoreBlip,
+        kCheckSingleCoreBlip,
+        kSingleCoreDecayWait,
+        kMultiCoreSpike,
+        kCheckMultiCoreSpike,
+        kMultiCoreDecayWait,
+        kTouchTrigger,
+        kCheckTouchIdle,
+        kTouchLoaded,
+        kCheckTouchLoaded,
+        kDone,
+    };
+    struct State {
+        Phase phase = kIdleDecay;
+        uint64_t markNs = 0;
+        bool initialized = false;
+    };
+    static State st;
+    st = {};
+
+    gBusySchedule.assign(240, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    gStepHook = [](size_t step, unsigned ms) {
+        (void)ms;
+        const std::string text = snapshot();
+        const uint64_t nowNs = wideField(lineFor(text, "version="), "sample_ns");
+        if (!st.initialized) {
+            st.markNs = nowNs;
+            st.initialized = true;
+        }
+        const auto d0 = lineFor(text, "d0 "), d1 = lineFor(text, "d1 "), d2 = lineFor(text, "d2 ");
+        const auto l3 = lineFor(text, "l3 "), mb = lineFor(text, "mem_bcm ");
+        const auto ver = lineFor(text, "version=");
+
+        switch (st.phase) {
+        case kIdleDecay:
+            if (step >= 10 && nowNs - st.markNs >= 160000000ull) {
+                CHECK(field(d0, "vote_khz") == 300000);
+                CHECK(field(d1, "vote_khz") == 300000);
+                CHECK(field(d2, "vote_khz") == 300000);
+                CHECK(field(l3, "vote_khz") == 384000);
+                CHECK(field(mb, "tier") == 0 && field(mb, "acv_vote") == 0);
+                native_adreno_method_stats[19][0] = 1;
+                st.phase = kSporadicSubmit1;
+            }
+            break;
+        case kSporadicSubmit1:
+            CHECK(field(ver, "frame_floor") == 0);
+            native_adreno_method_stats[19][0] = 2;
+            st.phase = kSporadicSubmit2;
+            break;
+        case kSporadicSubmit2:
+            CHECK(field(ver, "frame_floor") == 0);
+            CHECK(field(mb, "tier") == 0);
+            st.markNs = nowNs;
+            st.phase = kSporadicWait;
+            break;
+        case kSporadicWait:
+            CHECK(field(ver, "frame_floor") == 0);
+            if (nowNs - st.markNs >= 64000000ull) {
+                native_adreno_method_stats[19][0] = 3;
+                st.phase = kSustainedSubmit1;
+            }
+            break;
+        case kSustainedSubmit1:
+            CHECK(field(ver, "frame_floor") == 0);
+            native_adreno_method_stats[19][0] = 4;
+            st.phase = kSustainedSubmit2;
+            break;
+        case kSustainedSubmit2:
+            CHECK(field(ver, "frame_floor") == 0);
+            native_adreno_method_stats[19][0] = 5;
+            st.phase = kSustainedSubmit3;
+            break;
+        case kSustainedSubmit3:
+            st.phase = kCheckFraming;
+            break;
+        case kCheckFraming:
+            CHECK(field(ver, "frame_floor") == 1);
+            CHECK(field(d0, "vote_khz") == 384000);
+            CHECK(field(d1, "vote_khz") == 384000);
+            CHECK(field(d2, "vote_khz") == 300000);
+            CHECK(field(l3, "vote_khz") == 576000);
+            CHECK(field(mb, "tier") == 1 && field(mb, "mc0_vote") == 8191 && field(mb, "acv_vote") == 8);
+            st.markNs = nowNs;
+            st.phase = kFrameDecayWait;
+            break;
+        case kFrameDecayWait:
+            if (nowNs - st.markNs >= 480000000ull) {
+                CHECK(field(ver, "frame_floor") == 0);
+                CHECK(field(mb, "tier") == 0 && field(mb, "acv_vote") == 0);
+                CHECK(field(l3, "vote_khz") == 384000);
+                CHECK(field(d0, "vote_khz") == 300000);
+                CHECK(field(d1, "vote_khz") == 300000);
+                native_keyboard_hid_stats[1] = 1;
+                st.phase = kPointerTrigger;
+            }
+            break;
+        case kPointerTrigger:
+            st.phase = kCheckPointer;
+            break;
+        case kCheckPointer:
+            CHECK(field(ver, "touch_boost") == 0);
+            CHECK(field(d1, "vote_khz") == 384000);
+            CHECK(field(d2, "vote_khz") == 300000);
+            CHECK(field(l3, "vote_khz") == 576000);
+            CHECK(field(mb, "tier") == 0);
+            st.markNs = nowNs;
+            st.phase = kPointerDecayWait;
+            break;
+        case kPointerDecayWait:
+            if (nowNs - st.markNs >= 224000000ull) {
+                CHECK(field(d1, "vote_khz") == 300000);
+                CHECK(field(l3, "vote_khz") == 384000);
+                gBusySchedule[step] = {0, 0, 0, 920, 0, 0, 0, 0};
+                st.phase = kSingleCoreBlip;
+            }
+            break;
+        case kSingleCoreBlip:
+            st.phase = kCheckSingleCoreBlip;
+            break;
+        case kCheckSingleCoreBlip:
+            CHECK(field(d1, "vote_khz") == 384000); // Single-core d1 blip steps up progressively without jumping to 768 MHz.
+            st.markNs = nowNs;
+            st.phase = kSingleCoreDecayWait;
+            break;
+        case kSingleCoreDecayWait:
+            if (nowNs - st.markNs >= 96000000ull) {
+                CHECK(field(d1, "vote_khz") == 300000);
+                gBusySchedule[step] = {0, 0, 0, 920, 500, 0, 0, 0};
+                st.phase = kMultiCoreSpike;
+            }
+            break;
+        case kMultiCoreSpike:
+            st.phase = kCheckMultiCoreSpike;
+            break;
+        case kCheckMultiCoreSpike:
+            CHECK(field(d1, "vote_khz") == 768000); // Multi-core d1 spike triggers hispeed jump and mem_bcm tier=2.
+            CHECK(field(mb, "tier") == 2 && field(mb, "mc0_vote") == 16381 && field(mb, "acv_vote") == 8);
+            st.markNs = nowNs;
+            st.phase = kMultiCoreDecayWait;
+            break;
+        case kMultiCoreDecayWait:
+            if (nowNs - st.markNs >= 440000000ull) {
+                CHECK(field(d1, "vote_khz") == 300000);
+                CHECK(field(mb, "tier") == 0 && field(mb, "acv_vote") == 0);
+                CHECK(field(l3, "vote_khz") == 384000);
+                native_hid_input_events[6] = 1;
+                st.phase = kTouchTrigger;
+            }
+            break;
+        case kTouchTrigger:
+            st.phase = kCheckTouchIdle;
+            break;
+        case kCheckTouchIdle:
+            CHECK(field(ver, "touch_boost") == 1);
+            CHECK(field(d1, "vote_khz") == 768000);
+            CHECK(field(d2, "vote_khz") == 768000);
+            CHECK(field(l3, "vote_khz") == 960000);
+            CHECK(field(mb, "tier") == 1 && field(mb, "mc0_vote") == 8191 && field(mb, "acv_vote") == 8);
+            gBusySchedule[step] = {0, 0, 0, 500, 0, 0, 0, 0};
+            st.phase = kTouchLoaded;
+            break;
+        case kTouchLoaded:
+            st.phase = kCheckTouchLoaded;
+            break;
+        case kCheckTouchLoaded:
+            CHECK(field(ver, "touch_boost") == 1);
+            CHECK(field(mb, "tier") == 2 && field(mb, "mc0_vote") == 16381 && field(mb, "acv_vote") == 8);
+            st.phase = kDone;
+            throw StopSampler{};
+        case kDone:
+            throw StopSampler{};
+        }
+    };
+
+    try { governorThread(nullptr, 0); }
+    catch (const StopSampler &) {}
+    CHECK(st.phase == kDone);
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -840,6 +1063,7 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-default-off") result = boostDefaultOffTest();
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
+    else if (scenario == "energy-governor") result = energyGovernorTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

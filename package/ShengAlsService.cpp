@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "OriginalHIDEventServiceABI.h"
+#include "ShengAlsHidPolicy.h"
 
 // [0] stage (1 init, 2 handleStart, 3 registered, negative fail), [1] active opens, [2] copyEvent calls,
 // [3] dispatchEvent calls, [4] setProperties calls, [5] reportIntervalUs, [6] last integer lux, [7] err.
@@ -38,10 +39,9 @@ class ShengAlsService : public IOHIDEventService {
     OSString *transportStr = nullptr;
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
-    uint32_t seenSeq = 0;
     uint32_t reportIntervalUs = kDefaultReportIntervalUs;
-    uint32_t lastSentLux = 0xffffffffu;
-    uint64_t lastDispatchNs = 0;
+    ShengAlsHidPolicy alsPolicy = {};
+    volatile uint32_t forceSync = 0;
     bool stopping = false;
 
     static uint64_t nowNs() {
@@ -50,11 +50,14 @@ class ShengAlsService : public IOHIDEventService {
         return ns;
     }
 
-    IOHIDEvent *createAlsEvent() {
-        const uint32_t mlux = __atomic_load_n(&gAlsHidMilliLux, __ATOMIC_RELAXED);
-        const uint32_t lux = (mlux + 500u) / 1000u;
+    IOHIDEvent *createAlsEventForLux(uint32_t lux) {
         __atomic_store_n(&native_als_hid_stats[6], (int32_t)lux, __ATOMIC_RELAXED);
         return sheng_hid_als_event(mach_absolute_time(), lux, lux, lux, 0u, 0u, 0u);
+    }
+
+    IOHIDEvent *createAlsEvent() {
+        const uint32_t mlux = __atomic_load_n(&gAlsHidMilliLux, __ATOMIC_RELAXED);
+        return createAlsEventForLux((mlux + 500u) / 1000u);
     }
 
     IOReturn handlePropertyDict(OSDictionary *dict) {
@@ -76,34 +79,25 @@ class ShengAlsService : public IOHIDEventService {
 
     void tick() {
         if (stopping) return;
-        const uint32_t seq = __atomic_load_n(&gAlsHidSeq, __ATOMIC_ACQUIRE);
         const uint32_t ri = __atomic_load_n(&reportIntervalUs, __ATOMIC_RELAXED);
         if (ri == 0u) return;
 
+        const uint32_t mlux = __atomic_load_n(&gAlsHidMilliLux, __ATOMIC_ACQUIRE);
         const uint64_t ns = nowNs();
-        const uint64_t minGapNs = (uint64_t)ri * 1000ull;
-        if (lastDispatchNs != 0ull && ns > lastDispatchNs && (ns - lastDispatchNs) < minGapNs) {
-            const uint64_t remMs = (minGapNs - (ns - lastDispatchNs) + 999999ull) / 1000000ull;
-            if (alsTimer) alsTimer->setTimeoutMS((uint32_t)(remMs > 0ull ? remMs : 1ull));
-            return;
-        }
-
         const bool clientActive = __atomic_load_n(&native_als_hid_stats[1], __ATOMIC_RELAXED) > 0 ||
                                   __atomic_load_n(&native_als_hid_stats[2], __ATOMIC_RELAXED) > 0;
-        const bool needInitial = (lastSentLux == 0xffffffffu);
-        const bool heartbeat = (lastDispatchNs == 0ull) || (ns > lastDispatchNs && (ns - lastDispatchNs) >= 2000000000ull);
-        if (clientActive && (seq != seenSeq || needInitial || heartbeat)) {
-            IOHIDEvent *ev = createAlsEvent();
-            if (ev) {
+        const bool sync = __atomic_exchange_n(&forceSync, 0u, __ATOMIC_ACQ_REL) != 0u;
+        const ShengAlsHidDecision dec = sheng_als_hid_policy_eval(&alsPolicy, mlux, ns, ri, clientActive, sync);
+        if (dec.should_dispatch) {
+            if (IOHIDEvent *ev = createAlsEventForLux(dec.dispatch_lux)) {
                 dispatchEvent(ev, 0u);
                 ev->release();
                 __atomic_fetch_add(&native_als_hid_stats[3], 1, __ATOMIC_RELAXED);
-                lastSentLux = (uint32_t)__atomic_load_n(&native_als_hid_stats[6], __ATOMIC_RELAXED);
             }
-            seenSeq = seq;
-            lastDispatchNs = ns;
         }
-        if (clientActive && alsTimer) alsTimer->setTimeoutMS(1000);
+        if (dec.next_timeout_ms > 0u && alsTimer) {
+            alsTimer->setTimeoutMS(dec.next_timeout_ms);
+        }
     }
 
     static void timerFired(OSObject *owner, IOTimerEventSource *) {
@@ -175,7 +169,8 @@ public:
     bool handleOpen(IOService *client, IOOptionBits options, void *argument) override {
         if (!IOHIDEventService::handleOpen(client, options, argument)) return false;
         __atomic_fetch_add(&native_als_hid_stats[1], 1, __ATOMIC_RELAXED);
-        if (!stopping && alsTimer) alsTimer->setTimeoutMS(100);
+        __atomic_store_n(&forceSync, 1u, __ATOMIC_RELEASE);
+        if (!stopping && alsTimer) alsTimer->setTimeoutMS(20);
         return true;
     }
 
@@ -190,7 +185,7 @@ public:
             return IOHIDEventService::copyEvent(type, matching, options);
         }
         __atomic_fetch_add(&native_als_hid_stats[2], 1, __ATOMIC_RELAXED);
-        if (!stopping && alsTimer) alsTimer->setTimeoutMS(100);
+        if (!alsPolicy.has_sent && !stopping && alsTimer) alsTimer->setTimeoutMS(50);
         return createAlsEvent();
     }
 
@@ -199,7 +194,7 @@ public:
         OSNumber *evtType = matching ? OSDynamicCast(OSNumber, matching->getObject("EventType")) : nullptr;
         if (!evtType || evtType->unsigned32BitValue() == (uint32_t)kIOHIDEventTypeAmbientLightSensor) {
             __atomic_fetch_add(&native_als_hid_stats[2], 1, __ATOMIC_RELAXED);
-            if (!stopping && alsTimer) alsTimer->setTimeoutMS(100);
+            if (!alsPolicy.has_sent && !stopping && alsTimer) alsTimer->setTimeoutMS(50);
             return createAlsEvent();
         }
         return IOHIDEventService::copyMatchingEvent(matching);

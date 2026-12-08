@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../ShengAls.h"
+#include "../ShengAlsHidPolicy.h"
 
 static unsigned checks;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: FAIL %s\n", __FILE__, __LINE__, #x); exit(1); } ++checks; } while (0)
@@ -253,10 +254,81 @@ static void test_qrtr_integration(void) {
     CHECK(sheng_als_diag_text(diag, sizeof diag) > 0 && strstr(diag, "lux=250.500") != NULL);
 }
 
+static void test_hid_policy(void) {
+    ShengAlsHidPolicy pol;
+    sheng_als_hid_policy_reset(&pol);
+    const uint64_t MS = 1000000ULL;
+
+    /* 1. Inactive client or 0 ReportInterval -> no dispatch, no timer. */
+    ShengAlsHidDecision d = sheng_als_hid_policy_eval(&pol, 100000u, 100ULL * MS, 250000u, false, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 0u && !pol.has_sent);
+    d = sheng_als_hid_policy_eval(&pol, 100000u, 100ULL * MS, 0u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 0u && !pol.has_sent);
+
+    /* 2. Initial active sample dispatches immediately with zero periodic timer arming. */
+    d = sheng_als_hid_policy_eval(&pol, 100000u, 1000ULL * MS, 250000u, true, false);
+    CHECK(d.should_dispatch && d.dispatch_lux == 100u && d.next_timeout_ms == 0u && pol.has_sent);
+
+    /* 3. Steady light & +/-12% jitter even 10+ seconds later -> zero events and zero timer wakeups. */
+    d = sheng_als_hid_policy_eval(&pol, 111000u, 3000ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 0u);
+    d = sheng_als_hid_policy_eval(&pol, 89000u, 12000ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 0u);
+
+    /* 4. Brightening 100 -> 150 lux requires 1200 ms sustained debounce; reverting within deadband cancels. */
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 13000ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 1200u);
+    d = sheng_als_hid_policy_eval(&pol, 105000u, 13600ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 0u && pol.pending_dir == 0);
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 14000ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 1200u);
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 15199ULL * MS, 250000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 1u);
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 15200ULL * MS, 250000u, true, false);
+    CHECK(d.should_dispatch && d.dispatch_lux == 150u && d.next_timeout_ms == 0u);
+
+    /* 5. Darkening 150 -> 50 lux waits 2500 ms; direction reversal resets timer cleanly. */
+    d = sheng_als_hid_policy_eval(&pol, 50000u, 16000ULL * MS, 50000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 2500u);
+    d = sheng_als_hid_policy_eval(&pol, 200000u, 17000ULL * MS, 50000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 1200u && pol.pending_dir == 1);
+    d = sheng_als_hid_policy_eval(&pol, 50000u, 17500ULL * MS, 50000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 2500u && pol.pending_dir == -1);
+    d = sheng_als_hid_policy_eval(&pol, 50000u, 20000ULL * MS, 50000u, true, false);
+    CHECK(d.should_dispatch && d.dispatch_lux == 50u && d.next_timeout_ms == 0u);
+
+    /* 6. Pitch-dark rule: 3500 mlux -> 0 mlux triggers darkening despite < 5000 mlux delta. */
+    pol.last_sent_mlux = 3500u;
+    pol.last_sent_lux = 4u;
+    pol.last_dispatch_ns = 21000ULL * MS;
+    d = sheng_als_hid_policy_eval(&pol, 0u, 22000ULL * MS, 50000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 2500u && pol.pending_dir == -1);
+    d = sheng_als_hid_policy_eval(&pol, 0u, 24500ULL * MS, 50000u, true, false);
+    CHECK(d.should_dispatch && d.dispatch_lux == 0u && d.next_timeout_ms == 0u);
+
+    /* 7. Forced client re-open sync dispatches immediately regardless of deadband/debounce. */
+    d = sheng_als_hid_policy_eval(&pol, 0u, 24550ULL * MS, 50000u, true, true);
+    CHECK(d.should_dispatch && d.dispatch_lux == 0u && d.next_timeout_ms == 0u);
+
+    /* 8. Minimum 500 ms async push gap enforced even with 50 ms ReportInterval. */
+    sheng_als_hid_policy_reset(&pol);
+    pol.has_sent = true;
+    pol.last_sent_mlux = 100000u;
+    pol.last_sent_lux = 100u;
+    pol.last_dispatch_ns = 30000ULL * MS;
+    pol.pending_dir = 1;
+    pol.pending_since_ns = 28000ULL * MS; /* debounce already satisfied at 29200 ms */
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 30200ULL * MS, 50000u, true, false);
+    CHECK(!d.should_dispatch && d.next_timeout_ms == 300u);
+    d = sheng_als_hid_policy_eval(&pol, 150000u, 30500ULL * MS, 50000u, true, false);
+    CHECK(d.should_dispatch && d.dispatch_lux == 150u && d.next_timeout_ms == 0u);
+}
+
 int main(void) {
     test_f32_and_curve();
     test_protocol_flow();
     test_qrtr_integration();
+    test_hid_policy();
     printf("PASS als host: %u checks\n", checks);
     return 0;
 }

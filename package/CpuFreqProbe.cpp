@@ -15,21 +15,18 @@
 // A cluster whose cores are all off reads enable 0 and state 0 (int-143 read at 7 s, before the secondary cores ran), so the
 // probe maps the windows once and sheng_cpufreq_poll(), called every log round, votes each domain the first time it reads
 // enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
-// Mode 4's governor runs every 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
+// Mode 4's governor runs every 8 or 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
 // over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
-// frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
-// after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
-// non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
+// frequency (schedutil's margin), the highest allowed level once a CPU is 88 % busy (and on 4-core d1 when domain sum busy >= 1350‰,
+// framing, or touch boost); it goes up at once and down after 32 ms of lower asks. Levels stay between `cpufreq-min=<MHz>` (default 0)
+// and mode 3's highest non-turbo level (or the cap), while EPSS L3 scales dynamically with load/memory/P-cluster clock ratio.
+// The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
 // cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
-// Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
-// instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
-// one, and go lower only after 12 windows in a row under 10 % busy.
-// Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
-// `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
-// domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
-// sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
-// never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
+// Touch boost: when touch/button HID report count moves, the P domains (1, 2) hold their highest allowed level until
+// `cpufreq-boost-ms=<ms>` (default 180, 0 = off); keyboard/touchpad pointer reports trigger a lighter 64 ms 48% floor on d1 only.
+// Outside a boost the P domains keep a 35% floor for 48 ms after busy < 10% before decaying.
+// Frame floor: sustained GPU submits (>= 3 consecutive or burst with <= 36 ms gap) keep d0 and d1 at or above
+// `cpufreq-frame-pct=<n>` (default 42) % of non-turbo max for `cpufreq-frame-ms=<ms>` (default 96, 0 = off).
 // Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
 // runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
 // Ramp count: over the last 10 s, per domain, the windows whose busiest CPU was at least 90 % busy (such a cluster is rarely all
@@ -204,7 +201,7 @@ struct Levels {
     uint8_t boostIndex;
     uint32_t boostKHz;
 };
-Levels gLevels[3];
+Levels gLevels[3], gL3Levels;
 uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
 unsigned gBoostMs, gFrameMs, gFramePct;
@@ -655,36 +652,66 @@ void setLevel(unsigned d, unsigned at) {
     w.votedKHz = levelKHz(gLevels[d], at);
 }
 
+void buildL3Levels() {
+    Levels &l = gL3Levels;
+    l.count = 0;
+    l.hasBoost = false;
+    l.boostIndex = 0;
+    l.boostKHz = 0;
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
+        if (i > 0 && khz == prev) break;
+        prev = khz;
+        if (gCapKHz && khz > gCapKHz) continue;
+        unsigned at = l.count;
+        while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
+        l.khz[at] = khz; l.index[at] = (uint8_t)i; ++l.count;
+    }
+}
+
+void setL3Level(unsigned at) {
+    if (!gL3Levels.count) return;
+    if (at >= gL3Levels.count) at = gL3Levels.count - 1;
+    const uint32_t level = gL3Levels.index[at];
+    wr32(gL3.va, kRegL3Vote, level);
+    gL3.voted = (int)level;
+    gL3.votedKHz = gL3Levels.khz[at];
+}
+
 void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
-    unsigned cur[3] = {};
-    uint64_t downNs[3] = {}, quietNs[3] = {};
-    bool ready[3] = {};
-    uint64_t boostAbs = 0, boostEnd = 0;
+    unsigned cur[3] = {}, l3Cur = 0;
+    uint64_t downNs[3] = {}, quietNs[3] = {}, l3DownNs = 0;
+    bool ready[3] = {}, l3Ready = false;
+    uint64_t boostAbs = 0, touchEnd = 0, pointerAbs = 0, pointerEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
+    const unsigned pointerMs = gBoostMs < 64u ? gBoostMs : 64u;
+    nanoseconds_to_absolutetime((uint64_t)pointerMs * 1000000, &pointerAbs);
     // Touch reports (native_hid_input_events[6]), plus when cpufreq-hid-boost=1 (default): hardware/home button HID
-    // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
-    // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
-    auto hidActivity = [&]() -> uint32_t {
+    // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick). Keyboard/touchpad
+    // pointer/mouse/scroll reports (native_keyboard_hid_stats[1]) use a lighter 64 ms d1 floor without maxing d2/DDR.
+    auto touchActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0;
-        if (gHidBoost) {
-            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
-            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
-        }
+        if (gHidBoost && &native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
         return count;
+    };
+    auto coverActivity = [&]() -> uint32_t {
+        return (gHidBoost && &native_keyboard_hid_stats) ? static_cast<uint32_t>(native_keyboard_hid_stats[1]) : 0;
     };
     // Track legacy Method 5 + NativeMetal Method 19 (SubmitManifest).
     auto gpuSubmitCount = [&]() -> uint32_t {
         if (!&native_adreno_method_stats) return 0;
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
     };
-    uint32_t hidCount = hidActivity();
+    uint32_t touchCount = touchActivity(), coverCount = coverActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     uint32_t submits = gpuSubmitCount();
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
+    unsigned frameStreak = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -697,30 +724,46 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
-        const uint32_t nowHid = hidActivity();
-        if (boostAbs && nowHid != hidCount) {
-            hidCount = nowHid;
-            if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
-            boostEnd = t + boostAbs;
+        const uint32_t nowTouch = touchActivity();
+        if (boostAbs && nowTouch != touchCount) {
+            touchCount = nowTouch;
+            if (t >= touchEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
+            touchEnd = t + boostAbs;
+        }
+        const uint32_t nowCover = coverActivity();
+        if (pointerAbs && nowCover != coverCount) {
+            coverCount = nowCover;
+            pointerEnd = t + pointerAbs;
         }
         if (frameAbs && &native_adreno_method_stats) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(t, &nowNs);
             const uint32_t now = gpuSubmitCount();
             if (now != submits) {
-                uint64_t nowNs = 0;
-                absolutetime_to_nanoseconds(t, &nowNs);
+                const uint32_t delta = now - submits;
                 submits = now;
-                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
-                    if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
-                    frameEnd = t + frameAbs;
+                if (haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 36000000ull) {
+                    const unsigned step = delta >= 2u ? 2u : 1u;
+                    frameStreak = frameStreak + step > 8u ? 8u : frameStreak + step;
+                    if (frameStreak >= 2u) {
+                        if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
+                        frameEnd = t + frameAbs;
+                    }
+                } else {
+                    frameStreak = 0;
                 }
                 lastSubmitNs = nowNs;
                 haveSubmit = true;
+            } else if (haveSubmit && nowNs > lastSubmitNs && (nowNs - lastSubmitNs) > 48000000ull) {
+                frameStreak = 0;
             }
         }
         const bool framing = t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
-        const bool boost = t < boostEnd;
+        const bool touchBoost = t < touchEnd;
+        const bool pointerBoost = t < pointerEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
+        uint32_t domainSumBusy[3] = {}, sumBusy = 0;
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
@@ -728,14 +771,37 @@ void governorThread(void *, wait_result_t) {
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const int d = kCpuDomain[c];
             cpuBusy[c] = (uint32_t)b;
+            domainSumBusy[d] += (uint32_t)b;
+            sumBusy += (uint32_t)b;
             if (b > busy[d]) busy[d] = b;
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        if (gMemBcm.ready) {
+            reclaimMemBcmInFlight();
+            memTier = gMemBcm.tier;
+            uint32_t wantTier = 0;
+            if (busy[2] >= 700 || busy[1] >= 750 || sumBusy >= 2800 || (touchBoost && (busy[1] >= 450 || busy[2] >= 450)))
+                wantTier = 2;
+            else if (touchBoost || framing || busy[2] >= 250 || busy[1] >= 300 || busy[0] >= 600 || sumBusy >= 1400)
+                wantTier = 1;
+            if (wantTier > memTier) {
+                memDownNs = 0;
+                if (applyMemBcmTier(wantTier)) memTier = wantTier;
+            } else if (wantTier < memTier) {
+                memDownNs += ns;
+                if (memDownNs >= 240000000ull) {
+                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
+                }
+            } else {
+                memDownNs = 0;
+                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
+            }
+        }
         native_cpufreq_rec rec = {};
         rec.abs = t;
-        rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
+        rec.flags = (touchBoost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
         snapshotBegin(t, ns, cpuBusy, rec.flags);
         for (unsigned d = 0; d < 3; ++d) {
@@ -756,9 +822,12 @@ void governorThread(void *, wait_result_t) {
             const unsigned nonTurboMax = l.count - 1;
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            const bool hiJump = (d == 1)
+                ? (busy[1] >= 880 && (domainSumBusy[1] >= 1350 || framing || touchBoost))
+                : (busy[d] >= 880);
             unsigned want = nonTurboMax;
-            if (busy[d] < 750) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+            if (!hiJump) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -776,13 +845,15 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (framing)
+            if (framing && d <= 1)
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * gFramePct) ++want;
+            if (pointerBoost && d == 1)
+                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * 48) ++want;
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
-                if (boost) want = nonTurboMax;
-                else if (quietNs[d] < 192000000ull)
-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
+                if (touchBoost) want = nonTurboMax;
+                else if (quietNs[d] < 48000000ull)
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * 35) ++want;
             } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                 // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
@@ -807,7 +878,7 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 64000000ull) {
+                if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= 32000000ull) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
             } else {
@@ -820,32 +891,50 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
-        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+        if (gL3.va && gMode >= 4 && (rd32(gL3.va, kRegEnable) & 1)) {
+            if (!l3Ready) {
+                buildL3Levels();
+                if (gL3Levels.count > 0) {
+                    l3Cur = gL3Levels.count - 1;
+                    setL3Level(l3Cur);
+                    refreshRow();
+                    l3Ready = true;
+                }
+            }
+            if (l3Ready && gL3Levels.count > 0) {
+                uint32_t l3Pct = 34u;
+                if (touchBoost || memTier >= 2u || busy[1] >= 750 || busy[2] >= 750 || sumBusy >= 2600u)
+                    l3Pct = 100u;
+                else if (framing || pointerBoost || memTier == 1u || busy[1] >= 300 || busy[2] >= 250 || busy[0] >= 650 || sumBusy >= 1400u)
+                    l3Pct = 60u;
+                for (unsigned d = 1; d <= 2; ++d) {
+                    if (ready[d] && gLevels[d].count && busy[d] >= 200) {
+                        uint32_t ratioPct = (uint32_t)((uint64_t)levelKHz(gLevels[d], cur[d]) * 85ull / gLevels[d].khz[gLevels[d].count - 1]);
+                        if (ratioPct > 100u) ratioPct = 100u;
+                        if (ratioPct > l3Pct) l3Pct = ratioPct;
+                    }
+                }
+                const uint32_t l3MaxKHz = gL3Levels.khz[gL3Levels.count - 1];
+                unsigned wantL3 = 0;
+                while (wantL3 + 1 < gL3Levels.count && (uint64_t)gL3Levels.khz[wantL3] * 100ull < (uint64_t)l3MaxKHz * l3Pct) ++wantL3;
+                if (wantL3 > l3Cur) {
+                    l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur); refreshRow();
+                } else if (wantL3 < l3Cur) {
+                    l3DownNs += ns;
+                    if (l3DownNs >= 128000000ull) {
+                        l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur); refreshRow();
+                    }
+                } else {
+                    l3DownNs = 0;
+                }
+            }
+        } else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) {
+            voteL3();
+        }
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
-        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
-        if (gMemBcm.ready) {
-            reclaimMemBcmInFlight();
-            memTier = gMemBcm.tier;
-            uint32_t sumBusy = 0;
-            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
-            uint32_t wantTier = 0;
-            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
-            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
-            if (wantTier > memTier) {
-                memDownNs = 0;
-                if (applyMemBcmTier(wantTier)) memTier = wantTier;
-            } else if (wantTier < memTier) {
-                memDownNs += ns;
-                if (memDownNs >= 960000000ull) {
-                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
-                }
-            } else {
-                memDownNs = 0;
-                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
-            }
-        }
+        fastPoll = framing || touchBoost || busy[1] >= 500 || busy[2] >= 500;
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
             const uint32_t n = __atomic_fetch_add(&native_cpufreq_count, 1u, __ATOMIC_RELAXED);
             ring[n & (kCpuFreqRing - 1)] = rec;
@@ -945,7 +1034,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 180, frameMs = 96, framePct = 42, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

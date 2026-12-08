@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -83,7 +84,7 @@ def check_driver_patch(orig_path: Path, patched_out: Path | None = None) -> None
     patched_src = work_path.read_text()
     v1, o1, b1, if1 = count_tokens(patched_src)
     assert v1 == v0, f"virtual keyword count changed: {v0} -> {v1} (vtable ABI must not change!)"
-    assert o1 == o0, f"override keyword count changed: {o0} -> {o1}"
+    assert o1 == o0 + 1, f"override keyword count mismatch: expected {o0 + 1} (setBlock added), got {o1}"
     assert b1 == 0, f"Unbalanced braces after patch: {b1}"
     assert if1 == 0, f"Unbalanced #if/#endif after patch: {if1}"
     assert mod.MARKER in patched_src
@@ -93,8 +94,10 @@ def check_driver_patch(orig_path: Path, patched_out: Path | None = None) -> None
         '"MaximumVariableRefreshRate"',
         "(uint64_t)refreshModes[0].minHz<<16",
         "(uint64_t)refreshModes[0].maxHz<<16",
+        "IOReturn setBlock(",
+        "blockType==51u || blockType==52u",
     ):
-        assert required in patched_src, f"Missing VRR attribute token in patched output: {required}"
+        assert required in patched_src, f"Missing VRR/ICC token in patched output: {required}"
     assert "kDisplayTimingID" not in patched_src, "Unused kDisplayTimingID should be removed"
     assert '"DPTimingModeId",activeTimingID,32' in patched_src, "Expected activeTimingID to be used in setDigitalOutMode"
     print(
@@ -103,9 +106,33 @@ def check_driver_patch(orig_path: Path, patched_out: Path | None = None) -> None
     )
 
 
+def check_legacy_abi() -> None:
+    spec = importlib.util.spec_from_file_location("gen_board_abi", ROOT / "scripts" / "gen-board-abi.py")
+    assert spec and spec.loader
+    gen_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen_mod)
+
+    abi = json.loads((ROOT / "scripts" / "legacy-display-26C5035r.json").read_text())
+    assert abi["methods"].get("setBlock") == 332, f"Expected setBlock at slot 332, got {abi['methods'].get('setBlock')}"
+    assert "opaque332" not in abi["names"], "opaque332 should be replaced by setBlock"
+    assert abi["names"].get("setBlock") == ["opaque332_141318", "EP4taskjjPKyjPKhm"]
+
+    slots = abi["slots"]
+    for base, (name, suffix) in abi["names"].items():
+        slot = abi["methods"].get(base)
+        if slot is None:
+            slot = int(base[len("opaque"):])
+        mangled = f"_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
+        want = int(slots[slot][1], 16)
+        got = gen_mod.discriminator(mangled)
+        assert got == want, f"Slot {slot} ({base} -> {mangled}) discriminator {got:#x} != {want:#x}"
+    print(f"legacy-display-26C5035r.json ABI OK ({len(abi['names'])} named slots verified, setBlock@332=0x769e)")
+
+
 def main(argv: list[str]) -> int:
     check_board_toml()
     check_workflow()
+    check_legacy_abi()
     if len(argv) >= 2:
         orig = Path(argv[1])
         out = Path(argv[2]) if len(argv) >= 3 else None

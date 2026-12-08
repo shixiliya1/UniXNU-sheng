@@ -1825,8 +1825,8 @@ void gpuStart() {
 // upthreshold 50). A window's work is its busy time times the frequency it ran at, so the sum holds across a level change. The
 // governor goes up at once to the lowest level at or above 1.1 x of that frequency, to the top when the span was over 85 % busy or
 // after 50 ms busy without a break; it goes down one level after 4 windows in a row (5 right after a step up) that would have needed
-// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 3,
-// 348 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
+// at most 0.8 x the next lower level, and back to the floor after 160 ms without work. `gpu-dcvs-min` is the floor level (default 1,
+// 220 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
 // order.
 // The span is 1 window by default: every window is judged by itself, and a load that starts in full reaches the top one window
 // later. A window is shorter than the gap between two jobs of a sparse load, so its busy share is the length of the one job in it:
@@ -1918,7 +1918,7 @@ void gpuPerfTick(uint64_t busyTicks) {
 }
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    unsigned floor = bootArg("gpu-dcvs-min", 3);
+    unsigned floor = bootArg("gpu-dcvs-min", 1);
     if (floor < 1) floor = 1;
     if (floor > kGpuTop) floor = kGpuTop;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
@@ -1942,7 +1942,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 200) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
@@ -1988,16 +1988,17 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         const bool lightActive = sumBusy * 100 >= sumNs * 3;
         const bool displayBound = lightActive && dispAgeNs <= 250000000ull;
+        const bool displayHeavy = sumBusy * 100 >= sumNs * 35 && dispAgeNs <= 250000000ull;
         // Level 6 (550 MHz / 10.7 GB/s on SM8550 A740) keeps active 3K@120Hz compositing out of DDR starvation.
         const unsigned activeFloor = floor > 6u ? floor : (6u <= kGpuTop ? 6u : kGpuTop);
         unsigned want = cur, reason = 0;
         bool rested = false;
-        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull || displayBound) {
+        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull || displayHeavy) {
             want = kGpuTop;reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10);reason = 2;
         } else if (lightActive || spanActive) {
-            const unsigned minActive = lightActive ? activeFloor : floor;
+            const unsigned minActive = (lightActive || displayBound) ? activeFloor : floor;
             if (cur < minActive) {
                 want = minActive;reason = 2;
             } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
@@ -2008,7 +2009,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
-            if (quiet >= 400000000ull) {want = floor;reason = 4;rested = true;}
+            if (quiet >= 160000000ull) {want = floor;reason = 4;rested = true;}
         }
         if (active || lightActive) idleSince = t;
         // Idle only after those 80 ms: one empty window at the floor is the gap between two light frames, not a rest, and the wake boost

@@ -246,6 +246,11 @@ PATCHES: list[tuple[str, str, str]] = [
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",activeTimingID,32);
         native_legacy_set_refresh_properties(this);
         return kIOReturnSuccess;
+    }
+    IOReturn setBlock(task_t,uint32_t,uint32_t blockType,const uint64_t *,uint32_t,const uint8_t *bytes,unsigned long byteCount) override {
+        // Accept WindowServer ICC matrix (51) and ICC curve (52) blocks; base slot 332 is an unsupported stub (0xE00002C7).
+        if(blockType==51u || blockType==52u)return (bytes && byteCount)?kIOReturnSuccess:kIOReturnBadArgument;
+        return kIOReturnUnsupported;
     }""",
     ),
 ]
