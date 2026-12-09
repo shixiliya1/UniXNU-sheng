@@ -276,6 +276,7 @@ class ShengBacklight : public IOService {
                 native_als_bl_stats[4] = native_als_bl_stats[4] + 1;
             }
             self->beginFade(goal, ms);
+            if (goal > 0u && kernelAutoBrightnessActive() && self->alsTimer) self->alsTimer->setTimeoutMS(250);
         }
     }
     void alsTick() {
@@ -289,13 +290,19 @@ class ShengBacklight : public IOService {
             native_als_bl_stats[5] = (int32_t)(mlux > 200000000u ? 200000000u : mlux);
         }
         const bool asleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0;
-        if (!alsHasSample || asleep) { alsPendingActive = false; return; }
-        if (!published ||
-            !kernelAutoBrightnessActive() ||
+        if (!kernelAutoBrightnessActive()) {
+            alsPendingActive = false;
+            return;
+        }
+        if (!alsHasSample || asleep ||
             __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u ||
             level == 0u || to == 0u) {
             alsPendingActive = false;
-            if (alsTimer) alsTimer->setTimeoutMS(1000);
+            return;
+        }
+        if (!published) {
+            alsPendingActive = false;
+            if (alsTimer) alsTimer->setTimeoutMS(500);
             return;
         }
         int32_t desired = (int32_t)alsLastCurveNits + alsManualBiasNits;
@@ -358,6 +365,8 @@ class ShengBacklight : public IOService {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
         if (!self || !self->published) return;
         self->setLevel(self->level);
+        if (!__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) && kernelAutoBrightnessActive() && self->alsTimer)
+            self->alsTimer->setTimeoutMS(100);
     }
     // After a wake, every 20 ms until the display shows frames again (LidClamshell.h lid_backlight_wake_ready): then the level comes back.
     static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -378,7 +387,7 @@ class ShengBacklight : public IOService {
         self->alsInitialized = false;
         self->alsPendingActive = false;
         native_als_bl_stats[1] = 0;
-        if (self->alsTimer) self->alsTimer->setTimeoutMS(300);
+        if (self->alsTimer && kernelAutoBrightnessActive()) self->alsTimer->setTimeoutMS(300);
     }
     // Attaching the two lines, retried while the GIC driver is not up yet; the engines keep working by polling meanwhile.
     static void attachFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -569,7 +578,7 @@ class ShengBacklight : public IOService {
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
-        if (alsTimer) alsTimer->setTimeoutMS(500);
+        if (alsTimer && kernelAutoBrightnessActive()) alsTimer->setTimeoutMS(500);
     }
 public:
     bool startBacklight(const bool usable[2]) {
@@ -708,6 +717,11 @@ extern "C" void sheng_backlight_lid(bool closed) {
 extern "C" void sheng_backlight_als_sample(uint32_t milli_lux) {
     __atomic_store_n(&gAlsMilliLux, milli_lux, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gAlsSeq, 1u, __ATOMIC_RELEASE);
+    native_als_bl_stats[5] = (int32_t)(milli_lux > 200000000u ? 200000000u : milli_lux);
+    if (!kernelAutoBrightnessActive() || __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
     if (IOTimerEventSource *timer = __atomic_load_n(&gAlsTimer, __ATOMIC_ACQUIRE)) timer->setTimeoutUS(1);
 }
 

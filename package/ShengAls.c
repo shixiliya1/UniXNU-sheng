@@ -7,6 +7,7 @@ extern void sheng_backlight_als_sample(uint32_t milli_lux) __attribute__((weak_i
 extern void sheng_als_hid_sample(uint32_t milli_lux) __attribute__((weak_import));
 
 static ShengAlsState gAls;
+static volatile uint32_t gAlsSuspended = 0u;
 
 static uint16_t als_le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t als_le32(const uint8_t *p) { return (uint32_t)als_le16(p) | ((uint32_t)als_le16(p + 2) << 16); }
@@ -94,14 +95,14 @@ static uint32_t build_client_req_qmi(uint8_t *out, uint32_t cap, uint16_t txn, u
     als_put32(pb + p, msg_id);
     p += 4u;
 
-    /* Field 3: susp_config { client_proc_type=1 (APSS), delivery_type=0 (WAKEUP) } */
+    /* Field 3: susp_config { client_proc_type=1 (APSS), delivery_type=1 (NO_WAKEUP) } */
     if (p + 6u > sizeof pb) return 0;
     pb[p++] = 0x1au;
     pb[p++] = 4u;
     pb[p++] = 0x08u;
     pb[p++] = 1u;
     pb[p++] = 0x10u;
-    pb[p++] = 0u;
+    pb[p++] = SHENG_ALS_DELIVERY_NO_WAKEUP;
 
     /* Field 4: request (sns_std_request) */
     if (inner_len == 0u || !inner) {
@@ -488,6 +489,20 @@ void sheng_als_reset(void) {
     gAls = (ShengAlsState){0};
 }
 
+int sheng_als_is_suspended(void) {
+    return __atomic_load_n(&gAlsSuspended, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void sheng_als_set_suspended(int suspended) {
+    const uint32_t next = suspended ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gAlsSuspended, next, __ATOMIC_ACQ_REL);
+    if (prev && !next && __atomic_load_n(&gAls.seq, __ATOMIC_ACQUIRE) != 0u) {
+        const uint32_t mlux = __atomic_load_n(&gAls.last_millilux, __ATOMIC_RELAXED);
+        if (sheng_backlight_als_sample) sheng_backlight_als_sample(mlux);
+        if (sheng_als_hid_sample) sheng_als_hid_sample(mlux);
+    }
+}
+
 void sheng_als_poll_service(QcomQrtr *q) {
     if (!q) return;
     const int idx = qcom_qrtr_find_remote(q, SHENG_ALS_QRTR_SERVICE);
@@ -528,7 +543,7 @@ void sheng_als_on_qrtr_data(void *context, QcomQrtr *q, uint32_t port, uint32_t 
             __atomic_fetch_add(&gAls.err_cnt, 1u, __ATOMIC_RELAXED);
         }
     }
-    if (got_sample) {
+    if (got_sample && !sheng_als_is_suspended()) {
         const uint32_t mlux = __atomic_load_n(&gAls.last_millilux, __ATOMIC_RELAXED);
         if (sheng_backlight_als_sample) sheng_backlight_als_sample(mlux);
         if (sheng_als_hid_sample) sheng_als_hid_sample(mlux);

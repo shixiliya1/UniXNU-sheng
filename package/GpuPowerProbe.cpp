@@ -54,6 +54,10 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <string.h>
 extern "C" {
 #include "GpuPowerBoard.h"
@@ -159,6 +163,23 @@ unsigned mode() {
     if (cached == ~0u) {unsigned m = 0; PE_parse_boot_argn("gpu-power", &m, sizeof m); cached = m > 9 ? 9 : m;}
     return cached;
 }
+unsigned bootArg(const char *name, unsigned fallback) {
+    unsigned value = fallback;
+    PE_parse_boot_argn(name, &value, sizeof value);
+    return value;
+}
+bool gpuDiagEnabled() {
+    return bootArg("diag", 0) == 1 || bootArg("gpu-heartbeat", 0) == 1;
+}
+volatile uint32_t gGpuSystemAsleep = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IONotifier *gGpuSleepNotifier = nullptr;
+IOReturn gpuSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) __atomic_store_n(&gGpuSystemAsleep, 1u, __ATOMIC_RELEASE);
+    else if (message == kIOMessageSystemHasPoweredOn) __atomic_store_n(&gGpuSystemAsleep, 0u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
+#endif
 void delayUs(void *, unsigned us) {IODelay(us);}
 constexpr uint64_t kPhys[5] = {GPB_GCC_GPU_PAGE, GPB_GCC_VOTE_PAGE, GPB_GPUCC_BASE, GPB_SMMU_BASE, GPB_GPU_BASE};
 constexpr uint64_t kLen[5] = {0x1000, 0x1000, GPB_GPUCC_SIZE, GPB_SMMU_GR0_SIZE, GPB_GPU_WINDOW};
@@ -614,7 +635,7 @@ void zapRow() {
     setRow(2, row);
 }
 void zapEnd() {
-    IOSleep(2000);
+    if (bootArg("diag", 0) == 1) IOSleep(2000);
     native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     zapRow();
 }
@@ -1376,11 +1397,6 @@ void publishAndWrapperTest(bool rounds) {
 // gpu-metal=1 publishes the Adreno accelerator for the original Metal discovery (the plugin bundle itself arrives through the
 // boot-time addon mount, gpu-addon=1, and the trust cache). gpu-selftest=1 runs the kernel-driven user-client tests that
 // int-024..031 already qualified, which frees the diagnostic rows for the plugin's own result.
-unsigned bootArg(const char *name, unsigned fallback) {
-    unsigned value = fallback;
-    PE_parse_boot_argn(name, &value, sizeof value);
-    return value;
-}
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
@@ -1807,7 +1823,7 @@ void gpuStart() {
         setRow(6, "S zap");
         if (zapLimit()) zapAndSecure();
         else setRow(2, "Z off");
-        startHeartbeatThread();
+        if (gpuDiagEnabled()) startHeartbeatThread();
         setRow(6, "S irq");
         irqAndTimer();
         const bool selftest = bootArg("gpu-selftest", 0) != 0;
@@ -1815,7 +1831,13 @@ void gpuStart() {
         setRow(5, "P start");
         if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);
         publishAndWrapperTest(selftest);
-        if (bootArg("gpu-metal", 0) == 1) publishMetal();
+        if (bootArg("gpu-metal", 0) == 1) {
+            if (bootArg("gpu-addon", 0) == 1) {
+                for (unsigned w = 0; w < 400 && __atomic_load_n(&native_gpu_addon_stage, __ATOMIC_ACQUIRE) < 1; ++w)
+                    IOSleep(25);
+            }
+            publishMetal();
+        }
         if (bootArg("gpu-dcvs", 0)) startGpuDcvs();
     }
 }
@@ -1842,6 +1864,7 @@ constexpr unsigned kGpuTop = 8;
 constexpr unsigned kGpuSpanMax = 8;   // `gpu-dcvs-span` at most
 constexpr unsigned kGpuKeep = 16;     // windows whose busiest span decides a step down
 extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_active_max_hz __attribute__((weak_import));
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
 // [13] touch boosts, [14] wake boosts
@@ -1946,9 +1969,34 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
+    bool wasAsleep = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(16);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!gGpuSleepNotifier && IOService::getPMRootDomain()) {
+            gGpuSleepNotifier = registerSleepWakeInterest(&gpuSleepWake, nullptr, nullptr);
+        }
+#endif
+        const bool deepIdle = idle && cur == floor && lastT >= touchEnd && lastT >= wakeEnd && !tracePerf;
+        IOSleep(wasAsleep ? 200 : (deepIdle ? 48 : 16));
+        if (__atomic_load_n(&gGpuSystemAsleep, __ATOMIC_ACQUIRE) != 0u) {
+            if (!wasAsleep) {
+                if (cur != floor && gpuVote(floor)) {
+                    cur = floor; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
+                }
+                idle = true; down = 0; hold = 0; runNs = 0;
+                wasAsleep = true;
+            }
+            continue;
+        }
+        if (wasAsleep) {
+            wasAsleep = false;
+            lastBusy = gpuBusyTicks();
+            lastT = mach_absolute_time();
+            idleSince = lastT;
+            wakeEnd = lastT + wakeAbs;
+            continue;
+        }
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1987,10 +2035,13 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         const bool lightActive = sumBusy * 100 >= sumNs * 3;
+        const bool mediumActive = sumBusy * 100 >= sumNs * 12;
         const bool displayBound = lightActive && dispAgeNs <= 250000000ull;
         const bool displayHeavy = sumBusy * 100 >= sumNs * 35 && dispAgeNs <= 250000000ull;
-        // Level 6 (550 MHz / 10.7 GB/s on SM8550 A740) keeps active 3K@120Hz compositing out of DDR starvation.
-        const unsigned activeFloor = floor > 6u ? floor : (6u <= kGpuTop ? 6u : kGpuTop);
+        const uint32_t dispHz = &native_legacy_active_max_hz
+            ? __atomic_load_n(&native_legacy_active_max_hz, __ATOMIC_RELAXED) : 120u;
+        const unsigned targetDispFloor = dispHz > 60u ? (mediumActive ? 6u : 3u) : (mediumActive ? 4u : 2u);
+        const unsigned displayFloor = floor > targetDispFloor ? floor : (targetDispFloor <= kGpuTop ? targetDispFloor : kGpuTop);
         unsigned want = cur, reason = 0;
         bool rested = false;
         if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull || displayHeavy) {
@@ -1998,7 +2049,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10);reason = 2;
         } else if (lightActive || spanActive) {
-            const unsigned minActive = (lightActive || displayBound) ? activeFloor : floor;
+            const unsigned minActive = displayBound ? displayFloor : floor;
             if (cur < minActive) {
                 want = minActive;reason = 2;
             } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
@@ -2073,6 +2124,10 @@ void heartbeat() {
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
     for (unsigned t = 0;; t += 2) {
+        if (__atomic_load_n(&gGpuSystemAsleep, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(2000);
+            continue;
+        }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
         if (gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
@@ -2123,7 +2178,7 @@ void heartbeat() {
         metalRows();
         registerExecObserver();
         if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
-        if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+        if (bootArg("diag", 0) == 1 && (t == 4 || t == 40 || t == 120)) ipiSelfTest();
         IOSleep(2000);
     }
 }
@@ -2183,8 +2238,7 @@ void gpuOn() {
     setRow(5, row);
     native_gpu_power_stage = gx ? 0x87 : 0x8f;
     if (gx && mode() >= 9) gpuStart();
-    if (gHeartbeatThread) for (;;) IOSleep(60000);
-    heartbeat();
+    if (!gHeartbeatThread && gpuDiagEnabled()) heartbeat();
 }
 void gmuColdStart(const gpb_result &r) {
     char row[64];
@@ -2311,6 +2365,8 @@ void gmuPrerequisites(const gpb_result &r) {
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
+            gVoteInputs.enable_acd = bootArg("gpu-acd", 1) ? 1 : 0;
+            gVoteInputs.enable_ifpc = bootArg("gpu-ifpc", 0) ? 1 : 0;
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
         } else parse = 8;
@@ -2368,12 +2424,13 @@ void gmuPrerequisites(const gpb_result &r) {
     }
 }
 void probeThread(void *, wait_result_t) {
-    registerExecObserver();
+    if (gpuDiagEnabled()) registerExecObserver();
     unsigned mode = 0;
     PE_parse_boot_argn("gpu-power", &mode, sizeof mode);
     {unsigned us = 0; if (PE_parse_boot_argn("gpu-pause-us", &us, sizeof us) && us >= 20 && us <= 100000) gPauseUs = us;}
     if (mode > 9) mode = 9;
-    IOSleep(10000);
+    const unsigned delayMs = bootArg("gpu-delay-ms", bootArg("diag", 0) == 1 ? 10000u : 0u);
+    if (delayMs) IOSleep(delayMs);
     native_gpu_power_stage = 1;
     unsigned have = 0;
     for (unsigned w = 0; w < 5; ++w) {

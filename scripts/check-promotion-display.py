@@ -96,6 +96,8 @@ def check_driver_patch(orig_path: Path, patched_out: Path | None = None) -> None
         "(uint64_t)refreshModes[0].maxHz<<16",
         "IOReturn setBlock(",
         "blockType==51u || blockType==52u",
+        "native_legacy_active_max_hz",
+        "native_legacy_icc_stats",
     ):
         assert required in patched_src, f"Missing VRR/ICC token in patched output: {required}"
     assert "kDisplayTimingID" not in patched_src, "Unused kDisplayTimingID should be removed"

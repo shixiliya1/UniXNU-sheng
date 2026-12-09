@@ -23,6 +23,7 @@ extern "C" {
 #define SHENG_ALS_MSG_ON_CHANGE    514u
 #define SHENG_ALS_MSG_SENSOR_EVENT 1025u
 #define SHENG_ALS_MAX_MILLILUX     200000000u
+#define SHENG_ALS_DELIVERY_NO_WAKEUP 1u
 
 enum {
     SHENG_ALS_IDLE = 0,
@@ -64,6 +65,8 @@ void sheng_als_process_qmi(ShengAlsState *s, const uint8_t *data, uint32_t len, 
                            uint32_t *reply_len, int *got_sample);
 
 void sheng_als_reset(void);
+void sheng_als_set_suspended(int suspended);
+int sheng_als_is_suspended(void);
 void sheng_als_poll_service(QcomQrtr *q);
 void sheng_als_on_qrtr_data(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from_port, const uint8_t *data,
                             uint32_t length);

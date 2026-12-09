@@ -16,6 +16,13 @@ void sheng_backlight_als_sample(uint32_t milli_lux) {
 }
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static int has_subbytes(const uint8_t *hay, uint32_t hlen, const char *needle, uint32_t nlen) {
+    if (!hay || !needle || nlen == 0u || hlen < nlen) return 0;
+    for (uint32_t i = 0; i <= hlen - nlen; ++i) {
+        if (memcmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
 static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void wr32(uint8_t *p, uint32_t v) { wr16(p, (uint16_t)v); wr16(p + 2, (uint16_t)(v >> 16)); }
 static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (uint32_t)(v >> 32)); }
@@ -112,10 +119,10 @@ static void test_protocol_flow(void) {
     const uint32_t rlen = sheng_als_build_suid_req(req, sizeof req, 0x0001u);
     CHECK(rlen > 12u && req[0] == QCOM_QMI_REQUEST && rd16(req + 3) == SHENG_ALS_QMI_REQ);
     CHECK(req[7] == 0x01u && rd16(req + 8) == (uint16_t)(rlen - 10u) && rd16(req + 10) == (uint16_t)(rlen - 12u));
-    /* pb[20] = 0x15 (fixed32 msg_id=512), pb[25..30] = 0x1a 04 08 01 10 00 (APSS=1, WAKEUP=0) */
+    /* pb[20] = 0x15 (fixed32 msg_id=512), pb[25..30] = 0x1a 04 08 01 10 01 (APSS=1, NO_WAKEUP=1) */
     CHECK(req[12 + 20] == 0x15u && req[12 + 21] == 0x00u && req[12 + 22] == 0x02u && req[12 + 23] == 0u && req[12 + 24] == 0u);
-    CHECK(req[12 + 25] == 0x1au && req[12 + 26] == 4u && req[12 + 27] == 0x08u && req[12 + 28] == 1u && req[12 + 29] == 0x10u && req[12 + 30] == 0u);
-    CHECK(strstr((const char *)req + 12, "ambient_light") != NULL);
+    CHECK(req[12 + 25] == 0x1au && req[12 + 26] == 4u && req[12 + 27] == 0x08u && req[12 + 28] == 1u && req[12 + 29] == 0x10u && req[12 + 30] == SHENG_ALS_DELIVERY_NO_WAKEUP);
+    CHECK(has_subbytes(req + 12, rlen - 12u, "ambient_light", 13u));
 
     ShengAlsState st = {0};
     st.state = SHENG_ALS_SUID_SENT;
@@ -252,6 +259,22 @@ static void test_qrtr_integration(void) {
     CHECK(bl_hits == 1u && bl_last_mlux == 250500u);
     char diag[256];
     CHECK(sheng_als_diag_text(diag, sizeof diag) > 0 && strstr(diag, "lux=250.500") != NULL);
+
+    /* Suspend suppresses callback delivery while still tracking latest sample; resume replays it. */
+    sheng_als_set_suspended(1);
+    CHECK(sheng_als_is_suspended() == 1);
+    wr32(sens_ev + 1, 0x41440000u); /* 12.25 lux */
+    pb_len = make_event_msg(pb, slo, shi, SHENG_ALS_MSG_SENSOR_EVENT, sens_ev, 7u, 0);
+    qmi_len = make_qmi_ind(ind, 3u, pb, pb_len);
+    memset(pkt, 0, sizeof pkt);
+    wr32(pkt, 1u); wr32(pkt + 4, QCOM_QRTR_DATA); wr32(pkt + 8, 5u); wr32(pkt + 12, 0x13u);
+    wr32(pkt + 20, qmi_len); wr32(pkt + 24, 1u); wr32(pkt + 28, SHENG_ALS_QRTR_PORT);
+    memcpy(pkt + 32, ind, qmi_len);
+    CHECK(qcom_qrtr_receive(&q, pkt, 32u + ((qmi_len + 3u) & ~3u)) == 0);
+    CHECK(bl_hits == 1u && bl_last_mlux == 250500u);
+    sheng_als_set_suspended(0);
+    CHECK(sheng_als_is_suspended() == 0);
+    CHECK(bl_hits == 2u && bl_last_mlux == 12250u);
 }
 
 static void test_hid_policy(void) {

@@ -3022,6 +3022,10 @@ static void writer(void *arg, wait_result_t result) {
       !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
     diag_at = autoreset > 25 ? autoreset - 25 : 180;
   log_diag_on = diag == 1; log_diag_export_at = diag_at;
+  uint32_t steady_ms = 30000;
+  PE_parse_boot_argn("log-ms", &steady_ms, sizeof steady_ms);
+  if (steady_ms < LogPeriodMs) steady_ms = LogPeriodMs;
+  if (steady_ms > 120000) steady_ms = 120000;
   unsigned phase1_retries = 0;
   uint32_t errors = 0;
   // Round times for the [log round] row: the last round's, the longest so far with its slowest step, and the rounds over 4 s.
@@ -3171,7 +3175,7 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
-    IOSleep(LogPeriodMs);
+    IOSleep((now >= 120 && diag != 1 && !autoreset && !phase1) ? steady_ms : LogPeriodMs);
   }
 }
 

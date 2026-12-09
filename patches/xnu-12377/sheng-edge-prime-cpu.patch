@@ -1,23 +1,31 @@
-Prefer an idle Prime core on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
+Prefer an idle Prime core for high-QoS threads on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
 
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -166,6 +166,27 @@
+@@ -166,6 +166,35 @@
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
 +TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", -1);
++TUNABLE(int, sheng_edge_prime_qos_only, "edge-prime-qos", 1);
 +
 +static inline int
-+sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)
++sched_pick_idle_cpu(processor_set_t pset, thread_t thread, uint64_t map, int last_chosen, bool use_next)
 +{
 +#if __AMP__
-+	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
-+	    (map & (1ULL << sheng_edge_prime_cpu)) != 0) {
-+		return sheng_edge_prime_cpu;
++	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
++		uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
++		bool high_qos = (thread != THREAD_NULL) && (thread->th_sched_bucket < TH_BUCKET_SHARE_DF);
++		if ((!sheng_edge_prime_qos_only || high_qos) && (map & prime_bit) != 0) {
++			return sheng_edge_prime_cpu;
++		}
++		if (sheng_edge_prime_qos_only && !high_qos && (map & ~prime_bit) != 0) {
++			map &= ~prime_bit;
++		}
 +	}
 +#else
 +	(void)pset;
++	(void)thread;
 +#endif
 +	if (use_next) {
 +		int cpuid = lsb_next(map, last_chosen);
@@ -30,7 +38,7 @@ Prefer an idle Prime core on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
  
  #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
  int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
-@@ -5219,10 +5240,7 @@
+@@ -5219,10 +5248,7 @@
  		/*
  		 * Look at the preferred cores first.
  		 */
@@ -38,11 +46,11 @@ Prefer an idle Prime core on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
 -		if (cpuid < 0) {
 -			cpuid = lsb_first(preferred_idle_map);
 -		}
-+		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
++		int cpuid = sched_pick_idle_cpu(pset, thread, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			pset->cpu_preferred_last_chosen = cpuid;
-@@ -5234,10 +5252,7 @@
+@@ -5234,10 +5260,7 @@
  		 */
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
@@ -50,16 +58,16 @@ Prefer an idle Prime core on PSET_AMP_P when edge-prime-cpu=<cpu> is set.
 -			if (cpuid < 0) {
 -				cpuid = lsb_first(non_avoided_idle_map);
 -			}
-+			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
++			cpuid = sched_pick_idle_cpu(pset, thread, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
  			if (cpuid >= 0) {
  				processor = processor_array[cpuid];
  				pset->cpu_preferred_last_chosen = cpuid;
-@@ -5248,7 +5263,7 @@
+@@ -5248,7 +5271,7 @@
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
 -		cpuid = lsb_first(idle_map);
-+		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
++		cpuid = sched_pick_idle_cpu(pset, thread, idle_map, -1, false);
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;

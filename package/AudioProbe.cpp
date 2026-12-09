@@ -36,6 +36,10 @@ extern "C" {
 #include "ShengAudioAbi.h"
 }
 #include <IOKit/IOService.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 
@@ -169,6 +173,20 @@ struct Audio {
     uint32_t capInFlight;
 };
 Audio gAudio;
+volatile uint32_t gAudioAsleep = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IONotifier *gAudioSleepNotifier = nullptr;
+IOReturn audioSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) {
+        __atomic_store_n(&gAudioAsleep, 1u, __ATOMIC_RELEASE);
+        if (gAudio.lock) IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    } else if (message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gAudioAsleep, 0u, __ATOMIC_RELEASE);
+        if (gAudio.lock) IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    }
+    return kIOReturnSuccess;
+}
+#endif
 
 // DSP thread: copy and wake, nothing else.
 void dspState(void *, int up) {
@@ -712,15 +730,26 @@ void serve(uint32_t ms) {
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
-            // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
-            if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
-            else if (gAudio.running && !gAudio.stopAsked) gAudio.stopAsked = nowMs();
-            else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
-            if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
-            if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (!gAudioSleepNotifier && IOService::getPMRootDomain()) {
+                gAudioSleepNotifier = registerSleepWakeInterest(&audioSleepWake, nullptr, nullptr);
+            }
+#endif
+            const bool asleep = __atomic_load_n(&gAudioAsleep, __ATOMIC_ACQUIRE) != 0u;
+            if (asleep) {
+                if (gAudio.running) {gAudio.stopAsked = 0; stopOutput();}
+                if (gAudio.capturing) stopInput();
+            } else {
+                // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
+                if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
+                else if (gAudio.running && !gAudio.stopAsked) gAudio.stopAsked = nowMs();
+                else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
+                if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
+                if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
+            }
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, (ms || gAudio.running || gAudio.capturing) ? 100 : 5000)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }

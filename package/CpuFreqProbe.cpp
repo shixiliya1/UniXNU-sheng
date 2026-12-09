@@ -39,6 +39,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <string.h>
@@ -75,6 +79,7 @@ extern volatile uint32_t native_thermal_over[3] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
+void sheng_cpufreq_system_sleep(bool asleep);
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
@@ -108,6 +113,10 @@ Window gDomain[3], gL3;
 unsigned gMode;
 uint32_t gCapKHz;
 IOLock *gLock;
+volatile uint32_t gCpuSystemAsleep;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IONotifier *gCpuSleepNotifier;
+#endif
 
 uint32_t rd32(uintptr_t base, uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(base + reg);}
 void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
@@ -558,13 +567,12 @@ bool applyMemBcmTier(uint32_t tier) {
 uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
 uint32_t levelKHz(const Levels &l, unsigned at) {return at < l.count ? l.khz[at] : l.boostKHz;}
 
-bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t votedKHz) {
-    if (!&sheng_thermal_boost_snapshot) return false;
-    ShengThermalBoostSnapshot snap = {};
-    if (!sheng_thermal_boost_snapshot(&snap)) {
+bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t votedKHz, const ShengThermalBoostSnapshot *snapPtr) {
+    if (!snapPtr) {
         gBoostThermalLatched[d] = true;
         return false;
     }
+    const ShengThermalBoostSnapshot &snap = *snapPtr;
     // Reject stale thermal snapshots when sampling stops or falls behind.
     const uint64_t periodNs = (uint64_t)snap.period_ms * 1000000ull;
     const uint64_t maxAgeNs = periodNs * 3ull > 1000000000ull ? periodNs * 3ull : 1000000000ull;
@@ -679,6 +687,14 @@ void setL3Level(unsigned at) {
     gL3.votedKHz = gL3Levels.khz[at];
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IOReturn cpuSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) sheng_cpufreq_system_sleep(true);
+    else if (message == kIOMessageSystemHasPoweredOn) sheng_cpufreq_system_sleep(false);
+    return kIOReturnSuccess;
+}
+#endif
+
 void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
@@ -719,11 +735,67 @@ void governorThread(void *, wait_result_t) {
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
     bool fastPoll = false;
+    bool wasAsleep = false;
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!gCpuSleepNotifier && IOService::getPMRootDomain()) {
+            gCpuSleepNotifier = registerSleepWakeInterest(&cpuSleepWake, nullptr, nullptr);
+        }
+#endif
+        IOSleep(wasAsleep ? 100 : (fastPoll ? 8 : 16));
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(dt, &ns);
+        const bool asleep = __atomic_load_n(&gCpuSystemAsleep, __ATOMIC_ACQUIRE) != 0u;
+        if (asleep) {
+            if (!wasAsleep) {
+                touchEnd = pointerEnd = frameEnd = 0;
+                frameStreak = 0;
+                haveSubmit = false;
+                memDownNs = l3DownNs = 0;
+                fastPoll = false;
+                if (gMemBcm.ready) {
+                    reclaimMemBcmInFlight();
+                    if (gMemBcm.tier != 0u) (void)applyMemBcmTier(0u);
+                    memTier = gMemBcm.tier;
+                }
+                IOLockLock(gLock);
+                const uint32_t zeroBusy[kCpus] = {};
+                snapshotBegin(t, ns, zeroBusy, 0);
+                for (unsigned d = 0; d < 3; ++d) {
+                    Window &w = gDomain[d];
+                    const bool enabled = w.va && (rd32(w.va, kRegEnable) & 1);
+                    if (enabled && ready[d] && gLevels[d].count > 0) {
+                        cur[d] = 0;
+                        downNs[d] = 0;
+                        quietNs[d] = 0;
+                        setLevel(d, 0);
+                    }
+                    snapshotDomain(d, enabled, enabled && ready[d], 0);
+                }
+                if (l3Ready && gL3Levels.count > 0) {
+                    l3Cur = 0;
+                    l3DownNs = 0;
+                    setL3Level(0);
+                }
+                snapshotL3();
+                snapshotMemBcm();
+                IOLockUnlock(gLock);
+                wasAsleep = true;
+            } else if (gMemBcm.ready && gMemBcm.inFlight) {
+                reclaimMemBcmInFlight();
+            }
+            for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+            continue;
+        }
+        if (wasAsleep) {
+            wasAsleep = false;
+            touchCount = touchActivity();
+            coverCount = coverActivity();
+            submits = gpuSubmitCount();
+        }
         const uint32_t nowTouch = touchActivity();
         if (boostAbs && nowTouch != touchCount) {
             touchCount = nowTouch;
@@ -775,8 +847,6 @@ void governorThread(void *, wait_result_t) {
             sumBusy += (uint32_t)b;
             if (b > busy[d]) busy[d] = b;
         }
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
@@ -802,6 +872,9 @@ void governorThread(void *, wait_result_t) {
         native_cpufreq_rec rec = {};
         rec.abs = t;
         rec.flags = (touchBoost ? 1 : 0) | (framing ? 2 : 0);
+        ShengThermalBoostSnapshot thermalSnap = {};
+        const bool hasThermalSnap = (&sheng_thermal_boost_snapshot != nullptr) &&
+                                    sheng_thermal_boost_snapshot(&thermalSnap);
         IOLockLock(gLock);
         snapshotBegin(t, ns, cpuBusy, rec.flags);
         for (unsigned d = 0; d < 3; ++d) {
@@ -858,20 +931,17 @@ void governorThread(void *, wait_result_t) {
                 // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
-            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
+            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0, hasThermalSnap ? &thermalSnap : nullptr);
             if (boostAllowed && busy[d] >= 900)
                 want = l.count;
-            // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
-            if (&sheng_thermal_boost_snapshot) {
-                ShengThermalBoostSnapshot tsnap = {};
-                if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
-                    gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull) {
-                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
-                    if (pct < 100u) {
-                        const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
-                        if (want > nonTurboMax) want = nonTurboMax;
-                        while (want > 0 && l.khz[want] > capKHz) --want;
-                    }
+            // Monotonic active thermal ceiling applied AFTER boostAllowed (reusing the cycle's snapshot).
+            if (hasThermalSnap && thermalSnap.sample_count && thermalSnap.sample_ns &&
+                gSnapshot.sampleNs >= thermalSnap.sample_ns && (gSnapshot.sampleNs - thermalSnap.sample_ns) <= 2000000000ull) {
+                const uint32_t pct = thermalCapPercent(thermalSnap.cpu_mc[d], thermalSnap.over_any != 0);
+                if (pct < 100u) {
+                    const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > capKHz) --want;
                 }
             }
             if (want > cur[d]) {
@@ -897,7 +967,6 @@ void governorThread(void *, wait_result_t) {
                 if (gL3Levels.count > 0) {
                     l3Cur = gL3Levels.count - 1;
                     setL3Level(l3Cur);
-                    refreshRow();
                     l3Ready = true;
                 }
             }
@@ -918,11 +987,11 @@ void governorThread(void *, wait_result_t) {
                 unsigned wantL3 = 0;
                 while (wantL3 + 1 < gL3Levels.count && (uint64_t)gL3Levels.khz[wantL3] * 100ull < (uint64_t)l3MaxKHz * l3Pct) ++wantL3;
                 if (wantL3 > l3Cur) {
-                    l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur); refreshRow();
+                    l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
                 } else if (wantL3 < l3Cur) {
                     l3DownNs += ns;
                     if (l3DownNs >= 128000000ull) {
-                        l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur); refreshRow();
+                        l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
                     }
                 } else {
                     l3DownNs = 0;
@@ -1033,6 +1102,10 @@ extern "C" void sheng_cpufreq_poll(void) {
     IOLockUnlock(gLock);
 }
 
+extern "C" void sheng_cpufreq_system_sleep(bool asleep) {
+    __atomic_store_n(&gCpuSystemAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 180, frameMs = 96, framePct = 42, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
@@ -1063,6 +1136,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     gBoostMaxMc = (int32_t)boostMaxC * 1000;
     gBoostResumeMc = (int32_t)boostResumeC * 1000;
     for (unsigned d = 0; d < 3; ++d) gBoostThermalLatched[d] = false;
+    __atomic_store_n(&gCpuSystemAsleep, 0u, __ATOMIC_RELEASE);
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;

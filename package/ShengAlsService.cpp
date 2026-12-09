@@ -7,6 +7,10 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -19,10 +23,12 @@
 // [0] stage (1 init, 2 handleStart, 3 registered, negative fail), [1] active opens, [2] copyEvent calls,
 // [3] dispatchEvent calls, [4] setProperties calls, [5] reportIntervalUs, [6] last integer lux, [7] err.
 extern "C" volatile int32_t native_als_hid_stats[8] = {};
+extern "C" void sheng_als_set_suspended(int) __attribute__((weak_import));
 
 namespace {
 volatile uint32_t gAlsHidMilliLux = 150000u;
 volatile uint32_t gAlsHidSeq = 0;
+volatile uint32_t gAlsSystemAsleep = 0;
 IOTimerEventSource *volatile gAlsHidTimer = nullptr;
 
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00u;
@@ -43,6 +49,30 @@ class ShengAlsService : public IOHIDEventService {
     ShengAlsHidPolicy alsPolicy = {};
     volatile uint32_t forceSync = 0;
     bool stopping = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    IONotifier *sleepNotifier = nullptr;
+
+    static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
+        ShengAlsService *self = static_cast<ShengAlsService *>(target);
+        if (message == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&gAlsSystemAsleep, 1u, __ATOMIC_RELEASE);
+            if (sheng_als_set_suspended) sheng_als_set_suspended(1);
+            if (self && self->alsTimer) self->alsTimer->cancelTimeout();
+        } else if (message == kIOMessageSystemHasPoweredOn) {
+            __atomic_store_n(&gAlsSystemAsleep, 0u, __ATOMIC_RELEASE);
+            if (self) __atomic_store_n(&self->forceSync, 1u, __ATOMIC_RELEASE);
+            if (sheng_als_set_suspended) sheng_als_set_suspended(0);
+            if (self && !self->stopping && self->alsTimer) self->alsTimer->setTimeoutMS(50);
+        }
+        return kIOReturnSuccess;
+    }
+
+    void ensureSleepInterest() {
+        if (!sleepNotifier && !stopping && IOService::getPMRootDomain()) {
+            sleepNotifier = registerSleepWakeInterest(&ShengAlsService::sleepWake, this, nullptr);
+        }
+    }
+#endif
 
     static uint64_t nowNs() {
         uint64_t ns = 0;
@@ -79,6 +109,10 @@ class ShengAlsService : public IOHIDEventService {
 
     void tick() {
         if (stopping) return;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        ensureSleepInterest();
+#endif
+        if (__atomic_load_n(&gAlsSystemAsleep, __ATOMIC_ACQUIRE) != 0u) return;
         const uint32_t ri = __atomic_load_n(&reportIntervalUs, __ATOMIC_RELAXED);
         if (ri == 0u) return;
 
@@ -144,6 +178,9 @@ public:
         setProperty("ALSSensorType", 1ULL, 32);
         __atomic_store_n(&native_als_hid_stats[5], (int32_t)reportIntervalUs, __ATOMIC_RELAXED);
         __atomic_store_n(&gAlsHidTimer, alsTimer, __ATOMIC_RELEASE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        ensureSleepInterest();
+#endif
         __atomic_store_n(&native_als_hid_stats[0], 2, __ATOMIC_RELEASE);
         return true;
     }
@@ -151,12 +188,18 @@ public:
     void handleStop(IOService *provider) override {
         stopping = true;
         __atomic_store_n(&gAlsHidTimer, nullptr, __ATOMIC_RELEASE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+#endif
         if (alsTimer) alsTimer->cancelTimeout();
         IOHIDEventService::handleStop(provider);
     }
 
     void free() override {
         __atomic_store_n(&gAlsHidTimer, nullptr, __ATOMIC_RELEASE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+#endif
         if (alsLoop && alsTimer) alsLoop->removeEventSource(alsTimer);
         OSSafeReleaseNULL(alsTimer);
         OSSafeReleaseNULL(alsLoop);
@@ -222,6 +265,7 @@ OSDefineMetaClassAndStructors(ShengAlsService, IOHIDEventService)
 extern "C" void sheng_als_hid_sample(uint32_t milli_lux) {
     __atomic_store_n(&gAlsHidMilliLux, milli_lux, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gAlsHidSeq, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gAlsSystemAsleep, __ATOMIC_ACQUIRE) != 0u) return;
     if (IOTimerEventSource *timer = __atomic_load_n(&gAlsHidTimer, __ATOMIC_ACQUIRE)) {
         timer->setTimeoutUS(1);
     }

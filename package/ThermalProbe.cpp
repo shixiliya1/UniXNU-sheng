@@ -32,6 +32,11 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include "ThermalProbe.h"
 
 extern "C" {
@@ -178,14 +183,25 @@ void sampleDomains() {
 IOLock *gBoostLock = nullptr;
 IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initialized and the first sample is published.
 ShengThermalBoostSnapshot gBoostSnap = {};
+volatile uint32_t gEffectivePeriodMs = 0;
+volatile uint32_t gThermalAsleep = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IONotifier *gThermalSleepNotifier = nullptr;
+IOReturn thermalSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillSleep) __atomic_store_n(&gThermalAsleep, 1u, __ATOMIC_RELEASE);
+    else if (message == kIOMessageSystemHasPoweredOn) __atomic_store_n(&gThermalAsleep, 0u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
+#endif
 
 void publishBoostSnapshot(uint32_t sampleCount) {
     if (!gBoostLock) return;
     uint64_t doneNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
+    const uint32_t eff = __atomic_load_n(&gEffectivePeriodMs, __ATOMIC_RELAXED);
     IOLockLock(gBoostLock);
     gBoostSnap.sample_ns = doneNs;
-    gBoostSnap.period_ms = gPeriodMs;
+    gBoostSnap.period_ms = eff ? eff : gPeriodMs;
     gBoostSnap.sample_count = sampleCount;
     gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
     for (unsigned d = 0; d < 3; ++d) {
@@ -195,10 +211,45 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     IOLockUnlock(gBoostLock);
 }
 
+unsigned adaptivePeriodMs() {
+    const bool over = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0u;
+    int32_t hottest = THERMAL_NONE;
+    static constexpr unsigned kWatchGroups[4] = {
+        THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
+    };
+    for (unsigned g : kWatchGroups) {
+        const int32_t v = native_thermal_now[g];
+        if (v != THERMAL_NONE && (hottest == THERMAL_NONE || v > hottest)) hottest = v;
+    }
+    if (over || hottest == THERMAL_NONE || hottest >= 68000) return gPeriodMs;
+    if (hottest >= 55000) return gPeriodMs < 250u ? 250u : gPeriodMs;
+    return gPeriodMs < 500u ? 500u : gPeriodMs;
+}
+
 void samplerThread(void *, wait_result_t) {
+    bool wasAsleep = false;
     for (;;) {
-        IOSleep(gPeriodMs);
-        sheng_thermal_sample();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!gThermalSleepNotifier && IOService::getPMRootDomain()) {
+            gThermalSleepNotifier = registerSleepWakeInterest(&thermalSleepWake, nullptr, nullptr);
+        }
+#endif
+        if (__atomic_load_n(&gThermalAsleep, __ATOMIC_ACQUIRE) != 0u) {
+            wasAsleep = true;
+            IOSleep(250);
+            continue;
+        }
+        if (wasAsleep) {
+            wasAsleep = false;
+            gLastAbs = 0;
+            sheng_thermal_sample();
+        }
+        const unsigned waitMs = adaptivePeriodMs();
+        __atomic_store_n(&gEffectivePeriodMs, waitMs, __ATOMIC_RELAXED);
+        IOSleep(waitMs);
+        if (__atomic_load_n(&gThermalAsleep, __ATOMIC_ACQUIRE) == 0u) {
+            sheng_thermal_sample();
+        }
     }
 }
 
@@ -254,6 +305,7 @@ extern "C" void sheng_thermal_probe(void) {
     mapWindow(gGicd, kGicd);
     gBoostLock = IOLockAlloc();
     if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;   // a sample is about seventy register reads; faster than this measures the probe
+    __atomic_store_n(&gEffectivePeriodMs, gPeriodMs, __ATOMIC_RELAXED);
     native_thermal_info[0] = 1;
     gReady = true;
     sheng_thermal_sample();

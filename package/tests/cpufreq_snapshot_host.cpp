@@ -1048,6 +1048,97 @@ static int energyGovernorTest() {
     return 0;
 }
 
+static int systemSleepTest() {
+    initWindows();
+    gBootArgs = {4, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::memset((void *)native_adreno_method_stats, 0, sizeof native_adreno_method_stats);
+    std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
+    std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+    gL3Levels = {};
+    sheng_cpufreq_probe();
+
+    std::vector<uint32_t> rsc(kRscSize / 4, 0);
+    rsc[0] = 3u << 16;
+    gMemBcm = {};
+    gMemBcm.rscVa = reinterpret_cast<uintptr_t>(rsc.data());
+    gMemBcm.layout = qcom_rsc_layout(rsc[0]);
+    gMemBcm.sh0 = {0x10000u, 4200000u, 8, 0, true};
+    gMemBcm.mc0 = {0x20000u, 4200000u, 8, 1, true};
+    gMemBcm.acv = {0x30000u, 1u, 1, 2, true};
+    gMemBcm.ready = true;
+    const uint32_t irqStatusIdx = (kRscTcsOffset + gMemBcm.layout.irq_status) / 4;
+    rsc[irqStatusIdx] = 1u << kRscSharedTcs;
+
+    enum Phase {
+        kRampUp,
+        kCheckAwakeHigh,
+        kEnterSleep,
+        kVerifySleeping,
+        kWakeUp,
+        kVerifyAwakeAgain,
+        kDone,
+    };
+    static struct {
+        Phase phase = kRampUp;
+        unsigned sleepPolls = 0;
+    } st;
+    st = {};
+
+    gBusySchedule.assign(40, {0, 0, 0, 920, 600, 0, 0, 950});
+    gSleepCalls = 0;
+    gStepHook = [](size_t step, unsigned ms) {
+        (void)step;
+        if (st.phase == kVerifySleeping && st.sleepPolls > 0) CHECK(ms == 100);
+        if (st.phase == kVerifyAwakeAgain) CHECK(ms == 8 || ms == 16);
+        const std::string text = snapshot();
+        const auto d0 = lineFor(text, "d0 "), d1 = lineFor(text, "d1 "), d2 = lineFor(text, "d2 ");
+        const auto l3 = lineFor(text, "l3 "), mb = lineFor(text, "mem_bcm ");
+        switch (st.phase) {
+        case kRampUp:
+            st.phase = kCheckAwakeHigh;
+            break;
+        case kCheckAwakeHigh:
+            CHECK(field(mb, "tier") == 2 && field(mb, "mc0_vote") == 16381 && field(mb, "acv_vote") == 8);
+            CHECK(field(d1, "vote_khz") == 768000 && field(d2, "vote_khz") == 768000);
+            CHECK(field(l3, "vote_khz") == 960000);
+            sheng_cpufreq_system_sleep(true);
+            st.phase = kEnterSleep;
+            break;
+        case kEnterSleep:
+            st.phase = kVerifySleeping;
+            break;
+        case kVerifySleeping:
+            CHECK(field(mb, "tier") == 0 && field(mb, "mc0_vote") == 0 && field(mb, "sh0_vote") == 0 && field(mb, "acv_vote") == 0);
+            CHECK(field(d0, "vote_khz") == 300000 && field(d1, "vote_khz") == 300000 && field(d2, "vote_khz") == 300000);
+            CHECK(field(l3, "vote_khz") == 300000);
+            if (++st.sleepPolls >= 3) {
+                sheng_cpufreq_system_sleep(false);
+                st.phase = kWakeUp;
+            }
+            break;
+        case kWakeUp:
+            st.phase = kVerifyAwakeAgain;
+            break;
+        case kVerifyAwakeAgain:
+            CHECK(field(mb, "tier") == 2 && field(mb, "mc0_vote") == 16381 && field(mb, "acv_vote") == 8);
+            CHECK(field(d1, "vote_khz") == 768000 && field(d2, "vote_khz") == 768000);
+            CHECK(field(l3, "vote_khz") == 960000);
+            st.phase = kDone;
+            throw StopSampler{};
+        case kDone:
+            throw StopSampler{};
+        }
+    };
+
+    try { governorThread(nullptr, 0); }
+    catch (const StopSampler &) {}
+    CHECK(st.phase == kDone);
+    sheng_cpufreq_system_sleep(false);
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -1064,6 +1155,7 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
     else if (scenario == "energy-governor") result = energyGovernorTest();
+    else if (scenario == "system-sleep") result = systemSleepTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

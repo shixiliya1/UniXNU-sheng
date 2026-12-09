@@ -16,7 +16,12 @@ PATCHES: list[tuple[str, str, str]] = [
     (
         "remove unused kDisplayTimingID",
         "static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;",
-        "static constexpr uint64_t kDisplayColorID=100;",
+        """static constexpr uint64_t kDisplayColorID=100;
+extern "C" {
+volatile uint32_t native_legacy_active_max_hz=120,native_legacy_active_min_hz=24;
+volatile uint32_t native_legacy_icc_stats[4]={};
+volatile uint8_t native_legacy_icc_block51_sample[64]={};
+}""",
     ),
     (
         "member refresh mode state & helpers",
@@ -55,6 +60,8 @@ PATCHES: list[tuple[str, str, str]] = [
         activeMaxHz=refreshModes[0].maxHz;
         activeMinHz=refreshModes[0].minHz;
         activeRefreshFixed=refreshModes[0].fixed;
+        __atomic_store_n(&native_legacy_active_max_hz,activeMaxHz,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_legacy_active_min_hz,activeMinHz,__ATOMIC_RELAXED);
     }
     const RefreshMode *findRefreshMode(uint32_t timingID) const {
         for(unsigned i=0;i<refreshModeCount;++i)if(refreshModes[i].timingID==timingID)return &refreshModes[i];
@@ -242,6 +249,8 @@ PATCHES: list[tuple[str, str, str]] = [
         activeMaxHz=mode->maxHz;
         activeMinHz=mode->minHz;
         activeRefreshFixed=mode->fixed;
+        __atomic_store_n(&native_legacy_active_max_hz,activeMaxHz,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_legacy_active_min_hz,activeMinHz,__ATOMIC_RELAXED);
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",activeTimingID,32);
         native_legacy_set_refresh_properties(this);
@@ -249,7 +258,19 @@ PATCHES: list[tuple[str, str, str]] = [
     }
     IOReturn setBlock(task_t,uint32_t,uint32_t blockType,const uint64_t *,uint32_t,const uint8_t *bytes,unsigned long byteCount) override {
         // Accept WindowServer ICC matrix (51) and ICC curve (52) blocks; base slot 332 is an unsupported stub (0xE00002C7).
-        if(blockType==51u || blockType==52u)return (bytes && byteCount)?kIOReturnSuccess:kIOReturnBadArgument;
+        if(blockType==51u || blockType==52u) {
+            if(!bytes || !byteCount)return kIOReturnBadArgument;
+            if(blockType==51u) {
+                __atomic_fetch_add(&native_legacy_icc_stats[0],1u,__ATOMIC_RELAXED);
+                __atomic_store_n(&native_legacy_icc_stats[1],byteCount>0xfffffffful?0xffffffffu:(uint32_t)byteCount,__ATOMIC_RELAXED);
+                const unsigned long n=byteCount<sizeof(native_legacy_icc_block51_sample)?byteCount:sizeof(native_legacy_icc_block51_sample);
+                for(unsigned long i=0;i<n;++i)native_legacy_icc_block51_sample[i]=bytes[i];
+            } else {
+                __atomic_fetch_add(&native_legacy_icc_stats[2],1u,__ATOMIC_RELAXED);
+                __atomic_store_n(&native_legacy_icc_stats[3],byteCount>0xfffffffful?0xffffffffu:(uint32_t)byteCount,__ATOMIC_RELAXED);
+            }
+            return kIOReturnSuccess;
+        }
         return kIOReturnUnsupported;
     }""",
     ),

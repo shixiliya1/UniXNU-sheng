@@ -123,6 +123,7 @@ void dpuThread(void *, wait_result_t) {
         for (unsigned i = 0; i < 2; ++i) {
             native_dpu_more[27 + 2 * i] = rd(kIntf[i] + kTearCheck); native_dpu_more[28 + 2 * i] = rd(kIntf[i] + kAutorefresh);
         }
+        native_dpu_more[39] = rd(kCtl + 0x13c);
     }
     if (gLevel >= 3) {
         native_dpu_more[35] = rd(kIntf[0] + kFrameCount);
