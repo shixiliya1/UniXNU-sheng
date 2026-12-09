@@ -1506,14 +1506,15 @@ void metalRows() {
 // This shows whether launchd ever started the owner job /private/var/ngpu/bin/adrenoprobed, and the last few programs it started.
 extern "C" void *kauth_listen_scope(const char *identifier,
     int (*callback)(void *cred, void *idata, unsigned action, uintptr_t arg0, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3), void *idata);
-extern "C" const char *vnode_getname(void *vp);
+struct vnode;
+extern "C" const char *vnode_getname(struct vnode *vp);
 extern "C" void vnode_putname(const char *name);
 volatile uint32_t gExecTotal, gExecDaemon;
 char gExecNames[6][9];
 volatile void *gExecListener;
 int execObserver(void *, void *, unsigned action, uintptr_t vnode, uintptr_t, uintptr_t, uintptr_t) {
     if (action != 6 /* KAUTH_FILEOP_EXEC */ || !vnode) return 3;   // KAUTH_RESULT_DEFER
-    const char *name = vnode_getname(reinterpret_cast<void *>(vnode));
+    const char *name = vnode_getname(reinterpret_cast<struct vnode *>(vnode));
     if (name) {
         if (!strncmp(name, "adrenoprobed", 12)) gExecDaemon = gExecDaemon + 1;
         const uint32_t slot = gExecTotal % 6;
@@ -1533,7 +1534,7 @@ char gVnPluginProc[17], gVnPlistProc[17];
 volatile void *gVnodeListener;
 int vnodeObserver(void *, void *, unsigned action, uintptr_t, uintptr_t vnode, uintptr_t, uintptr_t) {
     if (!vnode) return 3;
-    const char *name = vnode_getname(reinterpret_cast<void *>(vnode));
+    const char *name = vnode_getname(reinterpret_cast<struct vnode *>(vnode));
     if (!name) return 3;
     switch (name[0]) {
     case 'a':
