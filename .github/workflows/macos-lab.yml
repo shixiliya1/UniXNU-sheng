@@ -3,24 +3,61 @@ name: sheng macOS lab
 on:
   workflow_dispatch:
     inputs:
-      core_ref:
-        description: UniXNU core branch or commit (empty matches this branch if present, else main)
+      core_repository:
+        description: UniXNU core repo (owner/name)
         type: string
-        default: ""
+        default: "shixiliya1/UniXNU"
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: "dualboot-16k-27.3"
+      nativemetal_repository:
+        description: NativeMetal repo (owner/name)
+        type: string
+        default: "shixiliya1/NativeMetal"
+      nativemetal_ref:
+        description: NativeMetal branch or commit
+        type: string
+        default: "macos27-16k"
+      uefi_repository:
+        description: uefi-sheng repo (owner/name)
+        type: string
+        default: "shixiliya1/uefi-sheng"
+      uefi_ref:
+        description: uefi-sheng branch or commit
+        type: string
+        default: "dualboot-12g"
       page_size:
         description: CPU page size (16k default 16K/4K hybrid; 4k optional)
         type: choice
         options: ["16k", "4k"]
         default: "16k"
       ram:
-        description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
+        description: UEFI RAM memory-map target (12gb default for 12 GiB sheng)
         type: choice
-        options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        options: ["12gb", "all", "8gb", "16gb"]
+        default: "12gb"
+      runner:
+        description: GitHub Actions macOS runner label
+        type: choice
+        options: ["macos-26", "macos-26-intel"]
+        default: "macos-26"
+      init_data:
+        description: NEVER enable for existing unixnu install (must stay false to preserve golden data.dbr)
+        type: boolean
+        default: false
       root_storage:
-        description: Build the userdata root image
+        description: Build the 16.4 GiB userdata/unixnu root image (false skips root sparse build/upload)
+        type: boolean
+        default: false
+      boot_only:
+        description: Only stage boot*.img and package.manifest.json (skip payload.img, kernel.macho, and data.dbr)
         type: boolean
         default: true
+      save_caches:
+        description: Force re-uploading build/kernel caches even when restored from cache
+        type: boolean
+        default: false
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -34,7 +71,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
+  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || format('images-{0}-{1}', inputs.runner || 'macos-26', inputs.page_size || '16k') }}
   cancel-in-progress: false
 
 jobs:
@@ -47,7 +84,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -55,34 +92,44 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      EXPECTED_DATA_DBR_SHA256: "1a635f850f095ef8a4c394715ebd06cadab83ff3c34540f9234fdbe2c14c83f7"
+      MAX_BOOT_IMAGE_BYTES: "201326592"
     steps:
+      - name: Enforce zero-data-loss inputs
+        env:
+          INIT_DATA: ${{ inputs.init_data }}
+        run: |
+          if [ "$INIT_DATA" = "true" ]; then
+            echo "ERROR: init_data=true is forbidden in macos-lab.yml to protect existing unixnu SHNGDATA volume." >&2
+            exit 1
+          fi
+
       - name: Resolve refs and build target
         id: refs
         env:
+          INPUT_CORE_REPO: ${{ inputs.core_repository }}
           INPUT_CORE_REF: ${{ inputs.core_ref }}
-          BRANCH_NAME: ${{ github.ref_name }}
+          INPUT_NM_REPO: ${{ inputs.nativemetal_repository }}
+          INPUT_NM_REF: ${{ inputs.nativemetal_ref }}
+          INPUT_UEFI_REPO: ${{ inputs.uefi_repository }}
+          INPUT_UEFI_REF: ${{ inputs.uefi_ref }}
           PAGE_SIZE: ${{ inputs.page_size }}
         run: |
-          resolve_ref() {
-            local repo="$1"
-            local override="$2"
-            if [ -n "$override" ]; then
-              echo "$override"
-              return
-            fi
-            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
-              echo "$BRANCH_NAME"
-            else
-              echo "main"
-            fi
-          }
-          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          CORE_REPO="${INPUT_CORE_REPO:-shixiliya1/UniXNU}"
+          CORE_REF="${INPUT_CORE_REF:-dualboot-16k-27.3}"
+          NM_REPO="${INPUT_NM_REPO:-shixiliya1/NativeMetal}"
+          NM_REF="${INPUT_NM_REF:-macos27-16k}"
+          UEFI_REPO="${INPUT_UEFI_REPO:-shixiliya1/uefi-sheng}"
+          UEFI_REF="${INPUT_UEFI_REF:-dualboot-12g}"
           CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
           DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
           {
+            echo "core_repo=$CORE_REPO"
             echo "core_ref=$CORE_REF"
-            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "nativemetal_repo=$NM_REPO"
+            echo "nativemetal_ref=$NM_REF"
+            echo "uefi_repo=$UEFI_REPO"
+            echo "uefi_ref=$UEFI_REF"
             echo "cfg_dir=$CFG_DIR"
             echo "defconfig=$DEFCONFIG"
             echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
@@ -96,21 +143,21 @@ jobs:
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: ${{ steps.refs.outputs.core_repo }}
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/NativeMetal
+          repository: ${{ steps.refs.outputs.nativemetal_repo }}
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/uefi-sheng
-          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          repository: ${{ steps.refs.outputs.uefi_repo }}
+          ref: ${{ steps.refs.outputs.uefi_ref }}
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
@@ -135,12 +182,12 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Restore build inputs
+      - name: Restore NativeMetal v2 build cache
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
+          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ runner.arch }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -149,17 +196,110 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
 
+      - name: Check whether golden data.dbr was restored
+        id: check-dbr
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
+            echo "has_dbr=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dbr=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore preserved golden data.dbr from private Actions cache
+        id: golden-data-cache
+        if: steps.check-dbr.outputs.has_dbr != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-build-v1-macOS-golden-${{ github.run_id }}
+          restore-keys: sheng-macos27-build-v1-macOS-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Verify preserved golden data.dbr and board invariants
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+
+          expected = os.environ['EXPECTED_DATA_DBR_SHA256']
+          work_dbr = Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
+          cached_dbr = Path('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr')
+          if not work_dbr.is_file() and cached_dbr.is_file():
+              work_dbr.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(cached_dbr, work_dbr)
+          if not work_dbr.is_file():
+              raise SystemExit(f'CRITICAL: preserved golden data.dbr missing at {work_dbr} (cache restore failed)')
+          got = hashlib.sha256(work_dbr.read_bytes()).hexdigest()
+          if got != expected:
+              raise SystemExit(f'CRITICAL DATA LOSS RISK: data.dbr SHA-256 mismatch ({got} != {expected})')
+          print(f'Verified golden data.dbr ({work_dbr.stat().st_size} bytes, SHA-256={got})')
+          PY
+          python3 device/scripts/configure-dualboot.py --check
+          python3 device/scripts/check-promotion-display.py UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+          grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
+          python3 - <<'PY'
+          import os, re
+          seed = os.environ.get('UNIXNU_UNIQUE_CHIP_ID', '')
+          if not re.fullmatch(r'[0-9a-fA-F]{8}', seed):
+              raise SystemExit(f'UNIXNU_UNIQUE_CHIP_ID must be 8 ASCII hex digits (len={len(seed)})')
+          print('Secrets format OK (8-hex chip ID)')
+          PY
+
+      - name: Prepare macos-26-intel symlink
+        if: runner.arch == 'X64'
+        run: |
+          if [ ! -e /opt/homebrew ] && [ -d /usr/local ]; then
+            sudo mkdir -p /opt
+            sudo ln -s /usr/local /opt/homebrew
+          fi
+          df -h /
+
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+          brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang
+          BREW_PREFIX=$(brew --prefix)
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
+          RUSTUP_PREFIX=$(brew --prefix rustup)
+          UNIFDEF_PREFIX=$(brew --prefix unifdef)
+          python3 - "$BREW_PREFIX/bin/ipsw" <<'PYTHON'
+          import hashlib, os, platform, sys, tarfile, urllib.request
+          from pathlib import Path
+          arch, sha = (
+              ('arm64', 'e76b354d99a2d2456dfb57e3f9ba4d377ecbf46c71801444957998816c0c15be')
+              if platform.machine() == 'arm64'
+              else ('x86_64', 'b0cdc1fb9ab14352a885faa859013882fbf07e9c0c7d61ec9eccb1ec5e086349')
+          )
+          url = f'https://github.com/blacktop/ipsw/releases/download/v3.1.759/ipsw_3.1.759_macOS_{arch}_extras.tar.gz'
+          tgz = Path('/tmp/ipsw.tar.gz')
+          urllib.request.urlretrieve(url, tgz)
+          got = hashlib.sha256(tgz.read_bytes()).hexdigest()
+          assert got == sha, f'ipsw sha256 mismatch: {got} != {sha}'
+          dst = Path(sys.argv[1])
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          with tarfile.open(tgz, 'r:gz') as tf:
+              member = next(m for m in tf.getmembers() if Path(m.name).name == 'ipsw')
+              dst.write_bytes(tf.extractfile(member).read())
+          os.chmod(dst, 0o755)
+          tgz.unlink()
+          PYTHON
+          ipsw version
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
+            echo "$RUSTUP_PREFIX/bin"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
+            echo "$UNIFDEF_PREFIX/bin"
           } >> "$GITHUB_PATH"
+          export PATH="$RUSTUP_PREFIX/bin:$HOME/.cargo/bin:$BISON_PREFIX/bin:$UNIFDEF_PREFIX/bin:$PATH"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
@@ -183,6 +323,9 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+          if [ "$(uname -m)" != "arm64" ]; then
+            rustup target add aarch64-apple-darwin
+          fi
 
       - name: Identify kernel SDK cache
         id: kernel-sdk
@@ -190,14 +333,15 @@ jobs:
           PAGE_SIZE: ${{ inputs.page_size }}
         run: |
           python3 - <<'PYTHON'
-          import hashlib, os, subprocess
+          import hashlib, os, platform, subprocess
           from pathlib import Path
           version = (
               subprocess.check_output(['xcodebuild', '-version'])
               + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
               + os.environ['PAGE_SIZE'].encode()
           )
-          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
+          arch = 'arm64' if platform.machine() == 'arm64' else 'x64'
+          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-{arch}-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
@@ -214,6 +358,28 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
+      - name: Pre-fetch pinned Ath12kWifi FreeBSD commit
+        run: |
+          python3 - <<'PYTHON'
+          import json, shutil, subprocess
+          from pathlib import Path
+          lock = json.loads(Path('device/drivers/Ath12kWifi/tools/source-lock.json').read_text())
+          fb = lock['freebsd']
+          dst = Path('device/drivers/Ath12kWifi/deps/freebsd')
+          if dst.exists():
+              head = subprocess.run(['git', '-C', str(dst), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+              if head.returncode == 0 and head.stdout.strip() == fb['commit']:
+                  print('freebsd already at pinned commit', fb['commit'])
+                  raise SystemExit(0)
+              shutil.rmtree(dst)
+          dst.mkdir(parents=True, exist_ok=True)
+          subprocess.run(['git', 'init', str(dst)], check=True)
+          subprocess.run(['git', '-C', str(dst), 'remote', 'add', 'origin', fb['url']], check=True)
+          subprocess.run(['git', '-C', str(dst), 'sparse-checkout', 'init', '--cone'], check=True)
+          subprocess.run(['git', '-C', str(dst), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', fb['commit']], check=True)
+          subprocess.run(['git', '-C', str(dst), 'checkout', '--detach', fb['commit']], check=True)
+          PYTHON
+
       - name: Prepare installation
         working-directory: UniXNU
         env:
@@ -222,11 +388,36 @@ jobs:
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
+          ./unixnu ipsw fetch KernelCache --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
             python3 ../device/scripts/prepare-macos-install.py
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
+
+      - name: Rebuild EDK2 BaseTools natively on Intel
+        if: runner.arch == 'X64'
+        run: |
+          for bt in UniXNU/out/feeds/mu_basecore-*/BaseTools/Source/C; do
+            if [ -d "$bt" ]; then
+              make -C "$bt" cleanall || make -C "$bt" clean || true
+              rm -rf "$bt/bin" "$bt/libs"
+              find "$bt" -name '*.o' -delete
+              make -C "$bt" -j"$(sysctl -n hw.ncpu)"
+              file "$bt/bin/GenFw" "$bt/bin/TianoCompress"
+            fi
+          done
+
+      - name: Run host unit tests
+        run: |
+          python3 device/scripts/check-qsh-als-host.py
+          python3 device/scripts/check-fingerprint-app-host.py
+          python3 device/scripts/check-focus-pen-host.py
+          python3 device/scripts/check-pen-port-host.py --out /tmp/pen-port-host
+          python3 device/drivers/ShengHidInput/test_touch_send.py
+          python3 device/drivers/ShengHidInput/test_pen_send.py
+          python3 uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/test_memory_map.py
+          python3 UniXNU/scripts/porting-record.py check --device device
 
       - name: Build images
         id: build-images
@@ -239,6 +430,36 @@ jobs:
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
+
+      - name: Verify boot.img size, v4 header, and unchanged golden data.dbr
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, struct
+          from pathlib import Path
+
+          work = Path(os.environ['WORK_DIR'])
+          max_bytes = int(os.environ['MAX_BOOT_IMAGE_BYTES'])
+          expected_dbr = os.environ['EXPECTED_DATA_DBR_SHA256']
+
+          dbr = work / 'runtime/data.dbr'
+          assert dbr.is_file(), f'Missing data.dbr after build: {dbr}'
+          got_dbr = hashlib.sha256(dbr.read_bytes()).hexdigest()
+          assert got_dbr == expected_dbr, f'CRITICAL: data.dbr mutated during build ({got_dbr} != {expected_dbr})'
+
+          boots = sorted((work / 'boot').glob('boot*.img'))
+          assert boots, f'No boot*.img produced under {work / "boot"}'
+          for boot in boots:
+              raw = boot.read_bytes()
+              assert raw[:8] == b'ANDROID!', f'{boot.name}: invalid Android boot magic'
+              hdr_ver = struct.unpack_from('<I', raw, 40)[0]
+              ramdisk_sz = struct.unpack_from('<I', raw, 16)[0]
+              print(f'{boot.name}: {len(raw)} bytes ({len(raw)/1048576:.2f} MiB), hdr_ver={hdr_ver}, outer_ramdisk={ramdisk_sz}')
+              assert len(raw) <= max_bytes, f'CRITICAL: {boot.name} ({len(raw)}) exceeds boot_b limit ({max_bytes})!'
+              assert hdr_ver == 4 and ramdisk_sz == 0, f'{boot.name}: expected v4 header with outer ramdisk=0'
+          print(f'PASS: all boot images <= {max_bytes} B and data.dbr SHA-256 unchanged ({got_dbr})')
+          PY
 
       - name: Build root storage
         if: inputs.root_storage
@@ -260,11 +481,14 @@ jobs:
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          BOOT_ONLY: ${{ inputs.boot_only }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/package.manifest.json" artifacts/
+          if [ "$BOOT_ONLY" != true ] || [ "$BUILD_ROOT_STORAGE" = true ]; then
+            cp "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" artifacts/
+          fi
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
@@ -272,7 +496,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
+          name: sheng-macos-27-${{ inputs.page_size }}-${{ inputs.ram }}
           path: artifacts/
           compression-level: 0
           retention-days: 1
@@ -289,10 +513,10 @@ jobs:
           retention-days: 1
 
       - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-images.outcome == 'success' && (inputs.save_caches || steps.build-cache.outputs.cache-matched-key == '')
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -302,7 +526,7 @@ jobs:
             device/.cache/firmware
 
       - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-images.outcome == 'success' && (inputs.save_caches || steps.kernel-cache.outputs.cache-matched-key == '')
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}

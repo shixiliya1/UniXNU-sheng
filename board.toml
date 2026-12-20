@@ -14,8 +14,9 @@
 
 
 ["userdata"]
-"first_lba" = 3094592
-"last_lba" = 64007162
+"partition" = "unixnu"
+"first_lba" = 95030016
+"last_lba" = 128584447
 "lba_bytes" = 4096
 
 
@@ -136,7 +137,8 @@ CI_ENABLE_METAL_GPU = "0"
 header_version = 4
 embed_ramdisk_in_kernel = true
 ramdisk_compression = "uefi-chunks"
-ramdisk_max_bytes = 199229440
+max_image_bytes = 201326592
+ramdisk_max_bytes = 197132288
 
 
 ["device_tree"]
@@ -295,6 +297,12 @@ ramdisk_max_bytes = 199229440
 "ShengHidInput" = "build-gop-legacy-display-27.py"
 "SoftwareAES" = "build-gop-legacy-display-27.py"
 
+["os_overrides"."macos-27.3-26C5035r"."userdata"]
+"partition" = "unixnu"
+"first_lba" = 95030016
+"last_lba" = 128584447
+"lba_bytes" = 4096
+
 ["os_overrides"."macos-27.3-26C5035r"."payload"]
 "timeout" = 1
 # The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
@@ -311,7 +319,7 @@ ramdisk_max_bytes = 199229440
 # vm_compression_limit=163840 caps the in-core compressor pool at 2.5 GiB on 16 KiB CPU pages (163840 * 16 KiB).
 # aks-sls=3 enables AppleKeyStoreState soft screen-lock and selector 43 handling on both iPadOS 27 and macOS 27.3.
 # aks-data-identity=2 generates and persists a unique AKS identity in /private/var/.unixnu-aks-identity-v1 on first boot.
-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "native-ufs-unixnu=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "no-lc=1", "vsync=120", "vsync-min=24", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
 
 # Signed-text fixups applied when each page passes code-signing validation:
 # 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (26C5035r dyld_shared_cache_arm64e.03 +0x5de1134): keep 8-bit BGRA
@@ -338,17 +346,18 @@ ramdisk_max_bytes = 199229440
 ["os_overrides"."macos-27.3-26C5035r"."payload"."adt"]
 # T6050, the chip of Mac17,11.
 "chip_id" = "6050"
-# Universal 6 GiB bootstrap window spanning the high bank (works on 8/12/16 GiB units).
-# DarwinBoot lists holes and firmware reservations so XNU skips them when creating VM pages.
-"owned_memory_size" = "0x180000000"
+# 12 GiB sheng: 9 GiB contiguous high window (0x8C0000000..0xB00000000) via zus12873/DarwinBoot HeadPrefix
+# plus low-bank outside-memory adoption (~10.32 GiB usable RAM).
+"owned_memory_size" = "0x240000000"
+"owned_memory_floor" = "0x8C0000000"
 "owned_memory_excluded_ranges" = 64
 # DarwinBoot records where the payload RAM disk and the entry's initrd buffer lie in the firmware's memory map
 # (sysctl kern.boot_payload_memory).
 "loader_inputs" = true
-# XNU adopts the low bank through DarwinBoot's free-range table. Keep the
-# fixed ADSP buffer outside the VM allocator.
+# XNU adopts the low bank through DarwinBoot's free-range table. Keep AudioProbe + 16K-aligned
+# ShengDisplayStandby DMA (0xd0000000:0x14000) and the high-bank prefix (0x880000000:0x280000000) outside VM.
 "owned_memory_outside_ranges" = 64
-"owned_memory_outside_reserved" = ["0xd0000000:0x11000"]
+"owned_memory_outside_reserved" = ["0xd0000000:0x14000", "0x880000000:0x280000000"]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 "target" = "macos27"
@@ -357,13 +366,13 @@ ramdisk_max_bytes = 199229440
 # Pass --gpu-backend m2v (or UNIXNU_GPU_BACKEND=m2v) for the deprecated metal2vulkan fallback.
 "gpu_addon" = true
 "gpu_backend" = "native"
+"focus_pen" = true
 "fingerprint" = true
 # The macOS seed keeps the Data template's owners, so it is made as root (runtime.py prints the command).
 "data_seed_tool" = "scripts/make-macos-data-seed.py"
 "skip_setup" = true
-# The persistent Data store sits below the 1 GiB log reserve at the end of userdata and must clear the root image
-# (16.4 GiB with OS, SystemOS, App and their .vroot tables). 215 GiB overlapped it by 36 MiB; 210 GiB leaves 5 GiB.
-"data_gib" = 210
+# Existing unixnu partition (128.00 GiB): 108 GiB APFS Data + 16.4 GiB root + 1 GiB log reserve + guard.
+"data_gib" = 108
 # The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
 "boot_shims" = true
 # Mode B Stock Dolby DAP + CS35L43 HALO DSP audio server plug-in in /Library/Audio/Plug-Ins/HAL (Library/ files of addon).
@@ -413,4 +422,4 @@ ramdisk_max_bytes = 199229440
 
 ["os_overrides"."macos-27.3-26C5035r"."bootimg"]
 "template" = false
-"max_image_bytes" = 202375168
+"max_image_bytes" = 201326592
