@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Opt-in SM8550 ADSP QSH Ambient Light Sensor (ALS) auto-brightness client over QRTR.
- * Controlled by boot-arg als=0|1|2 (default 0, completely disabled):
+ * Controlled by boot-arg als=0|1|2|3 (default 0, completely disabled):
  *   als=0  disabled (zero QRTR port registration, zero ADSP traffic, servloc unchanged)
  *   als=1  observe-only (subscribes to ambient_light, logs lux & target nits, never writes backlight)
  *   als=2  closed-loop (drives AppleARMBacklight via sheng_backlight_set_als with EMA/hysteresis/override)
+ *   als=3  macOS native IOHIDEventService (feeds CoreBrightness via sheng_als_hid_sample; yields kernel
+ *          backlight drive once CoreBrightness opens ShengAlsService, with kernel fallback until then)
  *
  * NOTE: On sheng, ADSP SNS_CLIENT_SVC (400) may also require TFTP-over-QRTR (svc 4096) or
  * FastRPC sensorspd registry access (Phase 2) if ADSP does not advertise svc 400 after servloc. */
@@ -25,6 +27,8 @@ extern int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port
 extern void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context);
 extern void sheng_backlight_set_als(int32_t nits_16_16) __attribute__((weak_import));
 extern uint64_t sheng_als_now_ms(void) __attribute__((weak_import));
+extern void sheng_als_hid_sample(uint32_t milli_lux) __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
@@ -61,6 +65,14 @@ static int str_eq(const char *a, const char *b)
 static uint64_t now_ms(void)
 {
     return &sheng_als_now_ms ? sheng_als_now_ms() : 0u;
+}
+
+static int als_hid_claimed(void)
+{
+    return &native_als_hid_stats != NULL &&
+           __atomic_load_n(&native_als_hid_stats[0], __ATOMIC_ACQUIRE) == 3 &&
+           (__atomic_load_n(&native_als_hid_stats[1], __ATOMIC_RELAXED) > 0 ||
+            __atomic_load_n(&native_als_hid_stats[2], __ATOMIC_RELAXED) > 0);
 }
 
 static int send_pb(const uint8_t *pb, size_t pb_len)
@@ -165,13 +177,17 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_stats[1] = 6;
         native_als_stats[6]++;
         native_als_stats[8] = (int32_t)mlux;
+        if ((gAls.mode == 2u || gAls.mode == 3u) && &sheng_als_hid_sample) {
+            sheng_als_hid_sample(mlux);
+        }
 
         int32_t target_16_16 = 0;
         const int update = sheng_als_ctrl_sample(&gAls.ctrl, mlux, now_ms(), &target_16_16);
         native_als_stats[9] = (int32_t)gAls.ctrl.smoothed_mnits;
         if (update) {
             native_als_stats[10] = (int32_t)((uint32_t)target_16_16 >> 16);
-            if (gAls.mode == 2u && &sheng_backlight_set_als && gAls.ctrl.display_active) {
+            const int drive_bl = (gAls.mode == 2u) || (gAls.mode == 3u && !als_hid_claimed());
+            if (drive_bl && &sheng_backlight_set_als && gAls.ctrl.display_active) {
                 sheng_backlight_set_als(target_16_16);
                 native_als_stats[11]++;
             }
@@ -230,11 +246,16 @@ void sheng_als_notify_display(int active)
     native_als_stats[14] = (int32_t)next;
 }
 
+void sheng_als_set_suspended(int suspended)
+{
+    sheng_als_notify_display(!suspended);
+}
+
 void sheng_als_attach(void)
 {
     uint32_t mode = 0u;
     if (&PE_parse_boot_argn) PE_parse_boot_argn("als", &mode, (int)sizeof mode);
-    if (mode > 2u) mode = 0u;
+    if (mode > 3u) mode = 0u;
     gAls = (ShengAlsState){0};
     gAls.mode = mode;
     gAls.display_active = 1u;

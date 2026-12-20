@@ -132,6 +132,36 @@ static const char d_touch_diag[] BDE_DC = "One frame of the touch thread: counte
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_touch_diag, "A",
             d_touch_diag);
 
+extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+static int unixnu_als SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[384];
+  size_t at = 0;
+  if (&native_als_stats && at + 16 < sizeof text) {
+    const volatile int32_t *a = native_als_stats;
+    static const char f_als[] BDE_DC =
+        "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n";
+    int n = snprintf(text + at, sizeof text - at, f_als,
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                     a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_als_hid_stats && at + 16 < sizeof text) {
+    const volatile int32_t *h = native_als_hid_stats;
+    static const char f_als_hid[] BDE_DC =
+        "als-hid: st=%d open=%d copy=%d disp=%d setp=%d ri=%d lux=%d err=%d\n";
+    int n = snprintf(text + at, sizeof text - at, f_als_hid,
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+static const char d_als[] BDE_DC = "ADSP QSH ambient light sensor and macOS HID service state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als, "A", d_als);
+
 #define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX

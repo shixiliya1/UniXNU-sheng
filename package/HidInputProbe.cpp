@@ -21,6 +21,10 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_als_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsService.cpp");
+extern "C" bool sheng_als_service_start(IOService *provider);
+#endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -240,6 +244,16 @@ void native_hid_input_probe(void) {
         OSDictionary *match=IOService::serviceMatching("IOHIDResource");
         IOService *resource=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
         native_hid_resource_found=resource!=nullptr;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned als=0;PE_parse_boot_argn("als",&als,sizeof(als));
+        if(als==3 && resource && native_hid_class_sizes[2]>0) {
+            void *alsHandle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if(alsHandle) {
+                sheng_als_service_static_init();
+                if(!OSMetaClass::postModLoad(alsHandle)) (void)sheng_als_service_start(resource);
+            }
+        }
+#endif
         unsigned sendHome=0;PE_parse_boot_argn("offline-hid-home",&sendHome,sizeof(sendHome));
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
