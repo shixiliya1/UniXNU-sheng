@@ -361,20 +361,25 @@ jobs:
               print(f'Verified golden data.dbr SHA-256: {got}')
           PY
 
-      - name: fetch feeds and rebuild EDK2 BaseTools natively on Intel
-        if: runner.arch == 'X64'
+      - name: fetch feeds and ensure EDK2 BaseTools match host arch
         env:
           OS_INPUT: ${{ inputs.os }}
         run: |
           OS_ARG="$OS_INPUT"
           [ "$OS_ARG" = "macos" ] && OS_ARG="macos-27"
           (cd UniXNU && ./unixnu fetch -D ../device --os "$OS_ARG")
+          HOST_ARCH=$(uname -m)
           for bt in UniXNU/out/feeds/mu_basecore-*/BaseTools/Source/C; do
             if [ -d "$bt" ]; then
-              make -C "$bt" cleanall || make -C "$bt" clean || true
-              rm -rf "$bt/bin" "$bt/libs"
-              find "$bt" -name '*.o' -delete
-              make -C "$bt" -j"$(sysctl -n hw.ncpu)"
+              if [ ! -x "$bt/bin/GenFw" ] || [ ! -x "$bt/bin/TianoCompress" ] || \
+                 ! file "$bt/bin/GenFw" | grep -q "$HOST_ARCH" || \
+                 ! file "$bt/bin/TianoCompress" | grep -q "$HOST_ARCH"; then
+                echo "Rebuilding EDK2 BaseTools in $bt for $HOST_ARCH"
+                make -C "$bt" cleanall || make -C "$bt" clean || true
+                rm -rf "$bt/bin" "$bt/libs"
+                find "$bt" -name '*.o' -delete
+                make -C "$bt" -j"$(sysctl -n hw.ncpu)"
+              fi
               file "$bt/bin/GenFw" "$bt/bin/TianoCompress"
             fi
           done
