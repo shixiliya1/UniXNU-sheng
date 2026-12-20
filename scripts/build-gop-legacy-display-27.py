@@ -278,21 +278,27 @@ asm = OUT / 'original-bindings.S'
 # an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
 # symbols are reached through GOT entries, which keep their absolute value.
 DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
-text, addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(bindings.items()):
-    target = f'{va:#x}'
-    if name in DATA:
-        # Reached through GOT entries: plain pointers that the emitter does not move.
-        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
-        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
-        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-asm.write_text(text)
-(OUT / 'original-addresses.S').write_text(addresses)
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
+
+
+def emit_original_bindings():
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(bindings.items()):
+        target = f'{va:#x}'
+        if name in DATA:
+            # Reached through GOT entries: plain pointers that the emitter does not move.
+            addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
+            addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
+            text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    asm.write_text(text)
+    (OUT / 'original-addresses.S').write_text(addresses)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
+
+
+emit_original_bindings()
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
@@ -1029,6 +1035,7 @@ if MACOS:
     require(all(ext_entries[:len(slots)]) and not ext_entries[len(slots)],
             f'{ext_vt}: exact {len(slots)}-entry IOMobileFramebufferLegacy vtable')
     ext_owned = []
+    ext_added = False
     for i, (name, word) in enumerate(ext_entries[:len(slots)]):
         require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
                 f'{ext_vt} slot {i} ({name}) signed with IA, address diversity and original diversity {slots[i][1]:#x}')
@@ -1036,11 +1043,17 @@ if MACOS:
             ext_owned.append(i)
         elif '25IOMobileFramebufferLegacy' in name:
             require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
-            require(bindings.get(name) == slots[i][0] + slide,
-                    f'{ext_vt} slot {i} ({name}) bound in original-bindings.S')
+            target_va = slots[i][0] + slide
+            require(bindings.get(name, target_va) == target_va,
+                    f'{ext_vt} slot {i} ({name}) conflicts with existing binding in original-bindings.S')
+            if name not in bindings:
+                bindings[name] = target_va
+                ext_added = True
         else:
             require(i < BASE and slots[i][0] not in legacy_family,
                     f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
+    if ext_added:
+        emit_original_bindings()
     require(pure <= set(ext_owned), f'{ext_vt}: every original abstract slot is implemented')
     ext_undef = {n for n, _, k in ext_found if k == 1 and 'IOMobileFramebufferLegacy' in n}
     require(ext_undef <= set(bindings),
