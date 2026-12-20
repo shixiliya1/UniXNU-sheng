@@ -22,6 +22,8 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(void);
+extern "C" IOService *native_hid_pen_pointer_allocate(void);
 extern "C" void sheng_als_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsService.cpp");
 extern "C" bool sheng_als_service_start(IOService *provider);
 #endif
@@ -288,7 +290,23 @@ void native_hid_input_probe(void) {
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
-#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned pen = 0;
+                    if (started && PE_parse_boot_argn("touch-pen", &pen, sizeof pen) && pen >= 1) {
+                        IOService *pointer=native_hid_pen_pointer_allocate();
+                        const bool pointerAttached=pointer && pointer->init() && pointer->attach(resource);
+                        if(!pointerAttached || !pointer->start(resource)) {
+                            if(pointerAttached)pointer->detach(resource);
+                            OSSafeReleaseNULL(pointer);
+                        }
+                        IOService *devicePen = native_hid_pen_allocate();
+                        const bool attachedPen = devicePen && devicePen->init() && devicePen->attach(resource);
+                        if (!attachedPen || !devicePen->start(resource)) {
+                            if (attachedPen) devicePen->detach(resource);
+                            OSSafeReleaseNULL(devicePen);
+                        }
+                    }
+#else
                     unsigned buttons = 0;
                     if (started && native_hid_power_key_allocate &&
                         PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {

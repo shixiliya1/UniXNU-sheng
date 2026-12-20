@@ -549,8 +549,24 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
-    [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
+# Recompile TouchProbe.cpp with -Oz so Focus Pen + anti-ghost-touch fits comfortably in __PRELINK_TEXT.
+touch_command = json.loads((SRC / 'TouchProbe.command.json').read_text())
+touch_oz_command, i = [], 0
+while i < len(touch_command):
+    value = touch_command[i]
+    if value in ('-o', '-MF'):
+        touch_oz_command += [value, str(OUT / ('TouchProbe.o' if value == '-o' else 'TouchProbe.d'))]
+        i += 1
+    elif value in ('-O0', '-O1', '-O2', '-O3', '-Os', '-Oz'):
+        pass
+    else:
+        touch_oz_command.append(value)
+    i += 1
+touch_oz_command.append('-Oz')
+run(touch_oz_command, cwd=r['directory'])
+input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
+                 OUT / 'TouchProbe.o'] + \
+    [SRC / (stem + '.o') for stem in ('ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
@@ -1315,7 +1331,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
-            'ShengBattery.cpp', 'ShengBattmgr.c',
+            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
