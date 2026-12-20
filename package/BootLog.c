@@ -578,6 +578,7 @@ struct boot_log_header {
 // Writer state for the board page: 0 off, 1 waiting for the window, 2 writing, 3 stopped after errors, 4 stopped (GPT changed);
 // 5 in a header written by boot_log_panic_flush.
 volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
+volatile uint32_t boot_log_period_ms = LogPeriodMs;
 // Why the log window could not be opened, when the writer gave up on it (state 3 with no rounds).
 const char *volatile boot_log_open_refusal;
 volatile uint64_t boot_log_first_lba;
@@ -3331,6 +3332,7 @@ static void writer(void *arg, wait_result_t result) {
         (!autoreset || now + 35 < autoreset)) {
       sleep_ms = LogSteadyPeriodMs;
     }
+    __atomic_store_n(&boot_log_period_ms, sleep_ms, __ATOMIC_RELEASE);
     IOSleep(sleep_ms);
   }
 }

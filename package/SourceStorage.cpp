@@ -33,6 +33,7 @@ extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
 extern "C" void boot_log_tick(unsigned now);
 extern "C" void boot_log_checkpoint(const char *);
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
+extern "C" volatile uint32_t boot_log_period_ms __attribute__((weak_import));
 extern "C" const char *volatile boot_log_open_refusal;
 static uint32_t startup_probe_enabled;
 
@@ -65,12 +66,19 @@ static void boot_log_check(void *, wait_result_t)
         panic("SourceStorage: log has no log (state %u, rounds %u, errors %u, open: %s)", boot_log_state,
               boot_log_rounds, boot_log_errors, boot_log_open_refusal ? boot_log_open_refusal : "no refusal");
     uint32_t last = boot_log_rounds;
-    for (unsigned still = 0; boot_log_state == 2; IOSleep(1000)) {
+    for (uint32_t still_ms = 0; boot_log_state == 2;) {
+        const uint32_t raw_period = &boot_log_period_ms ? __atomic_load_n(&boot_log_period_ms, __ATOMIC_ACQUIRE) : 2000u;
+        const uint32_t period_ms = raw_period >= 2000u ? raw_period : 2000u;
+        const uint32_t step_ms = period_ms >= 10000u ? 5000u : 1000u;
+        IOSleep(step_ms);
+        if (boot_log_state != 2) break;
         const uint32_t now = boot_log_rounds;
-        still = now == last ? still + 1 : 0;
+        still_ms = now == last ? still_ms + step_ms : 0;
         last = now;
-        if (still >= 20)
-            panic("SourceStorage: log writer stalled for 20 s after %u rounds (errors %u)", now, boot_log_errors);
+        const uint32_t limit_ms = period_ms + 20000u;
+        if (still_ms >= limit_ms)
+            panic("SourceStorage: log writer stalled for %u s after %u rounds (errors %u, period %u ms)",
+                  still_ms / 1000u, now, boot_log_errors, period_ms);
     }
 }
 
