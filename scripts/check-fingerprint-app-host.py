@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host-only policy checks, ticket/IPC isolation tests, and bootstrap/installer validation."""
 from pathlib import Path
-import os, re, subprocess, tempfile
+import os, platform, re, subprocess, tempfile
 
 root = Path(__file__).resolve().parents[1]
 
@@ -38,9 +38,15 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)], check=True)
 
 with tempfile.TemporaryDirectory() as tmp:
-    prod = Path(tmp) / 'sheng-fp-login-policy'
+    prod_arm64 = Path(tmp) / 'sheng-fp-login-policy-arm64'
     subprocess.run(['xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos13.0',
-                    str(root / 'scripts/fp/FingerprintLoginPolicy.swift'), '-o', str(prod)], check=True)
+                    str(root / 'scripts/fp/FingerprintLoginPolicy.swift'), '-o', str(prod_arm64)], check=True)
+    if platform.machine() == 'arm64':
+        prod = prod_arm64
+    else:
+        prod = Path(tmp) / 'sheng-fp-login-policy-host'
+        subprocess.run(['xcrun', 'swiftc', '-O',
+                        str(root / 'scripts/fp/FingerprintLoginPolicy.swift'), '-o', str(prod)], check=True)
     assert os.geteuid() != 0, 'Host tests must not run as root'
     for bad_args in ([], ['--disable'], ['--enable'], ['--enable-admin'], ['--disable-admin'], ['--unknown']):
         r = subprocess.run([str(prod), *bad_args], capture_output=True, text=True)

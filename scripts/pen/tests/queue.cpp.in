@@ -20,7 +20,7 @@ static uint64_t chargeNowMs() {return clock_ms;}
 static int32_t native_battery_stats[16];
 static int (*qcom_ucsi_data_host)()=nullptr;
 static uint32_t (*qcom_ucsi_request_data_host)(uint8_t *)=nullptr;
-extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) bool sheng_dp_is_active(void) { return false; }
 static unsigned sends;
 static uint8_t sent[SHENG_CHARGE_REQUEST_BYTES];
 static int sheng_adsp_send(void *,const void *data,uint32_t size) {

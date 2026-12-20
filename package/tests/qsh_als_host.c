@@ -15,10 +15,12 @@ static unsigned gChecks;
 
 /* ---- Mock platform/QRTR shims for ShengAls.c ---- */
 extern volatile int32_t native_als_stats[16];
+volatile int32_t native_als_hid_stats[8];
 extern int sheng_als_enabled(void);
 extern void sheng_als_attach(void);
 extern void sheng_als_notify_manual(int32_t nits_16_16);
 extern void sheng_als_notify_display(int active);
+extern void sheng_als_set_suspended(int suspended);
 
 static uint32_t gBootAls;
 static uint64_t gNowMs;
@@ -28,6 +30,14 @@ static uint32_t gLastTxLen;
 static unsigned gTxCount;
 static unsigned gBlUpdates;
 static int32_t gLastBlNits;
+static unsigned gHidSamples;
+static uint32_t gLastHidMlux;
+
+void sheng_als_hid_sample(uint32_t milli_lux)
+{
+    gHidSamples++;
+    gLastHidMlux = milli_lux;
+}
 
 int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
 {
@@ -375,6 +385,34 @@ static void test_lifecycle(void)
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((140000ull << 16) / 1000u));
+
+    /* als=3: feeds ShengAlsService HID samples and yields kernel backlight once CoreBrightness opens it */
+    gBootAls = 3u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gHidSamples = 0; gLastHidMlux = 0; gNowMs = 1000u;
+    memset((void *)native_als_hid_stats, 0, sizeof native_als_hid_stats);
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    CHECK(sheng_als_enabled() && native_als_stats[0] == 3);
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    /* Before CoreBrightness opens ShengAlsService: both HID sample and kernel fallback backlight run */
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidSamples == 1u && gLastHidMlux == 150000u && gBlUpdates == 1u);
+    /* Once CoreBrightness opens ShengAlsService: HID sample keeps flowing, kernel backlight yields */
+    native_als_hid_stats[0] = 3;
+    native_als_hid_stats[1] = 1;
+    gNowMs = 5000u;
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(5000.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidSamples == 2u && gLastHidMlux == 5000000u && gBlUpdates == 1u);
+    /* sheng_als_set_suspended(1) suppresses samples cleanly */
+    sheng_als_set_suspended(1);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(200.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidSamples == 2u && native_als_stats[14] == 0);
+    sheng_als_set_suspended(0);
+    CHECK(native_als_stats[14] == 1);
 }
 
 int main(void)
