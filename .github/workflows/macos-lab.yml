@@ -183,26 +183,13 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Free disk space and tune concurrency on macos-26-intel
+      - name: Tune concurrency on macos-26-intel
         if: runner.arch == 'X64'
         run: |
           df -h /
-          ACTIVE_XCODE=$(python3 -c 'import os; print(os.path.realpath(os.environ["DEVELOPER_DIR"].removesuffix("/Contents/Developer")))')
-          echo "Keeping active Xcode: $ACTIVE_XCODE"
-          for app in /Applications/Xcode*.app; do
-            [ -e "$app" ] || continue
-            [ -L "$app" ] && continue
-            REAL=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$app")
-            if [ "$REAL" != "$ACTIVE_XCODE" ]; then
-              echo "Removing unused $app"
-              sudo rm -rf "$app"
-            fi
-          done
-          sudo rm -rf /Users/runner/Library/Android/sdk /usr/local/share/dotnet || true
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           echo "JOBS=2" >> "$GITHUB_ENV"
           echo "UNIXNU_IPSW_JOBS=4" >> "$GITHUB_ENV"
-          df -h /
 
       - name: Restore NativeMetal v2 build cache
         id: build-cache
@@ -298,7 +285,7 @@ jobs:
         run: |
           BREW_PREFIX=$(brew --prefix)
           if [ "$(uname -m)" = "arm64" ]; then
-            brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd
+            brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang
             LLVM_PREFIX=$(brew --prefix llvm)
             LLD_PREFIX=$(brew --prefix lld)
             BISON_PREFIX=$(brew --prefix bison)
@@ -419,6 +406,31 @@ jobs:
               rm -rf /tmp/mtools-4.0.50 /tmp/mtools-4.0.50.tar.gz
             fi
             mcopy --version
+            if ! command -v glslangValidator >/dev/null 2>&1; then
+              python3 - "$BREW_PREFIX/bin" <<'PYTHON'
+          import hashlib, os, sys, tarfile, urllib.request
+          from pathlib import Path
+          expected = 'acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972'
+          url = 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz'
+          tgz = Path('/tmp/glslang.tar.gz')
+          urllib.request.urlretrieve(url, tgz)
+          got = hashlib.sha256(tgz.read_bytes()).hexdigest()
+          assert got == expected, f'glslang sha256 mismatch: {got} != {expected}'
+          bin_dir = Path(sys.argv[1])
+          bin_dir.mkdir(parents=True, exist_ok=True)
+          with tarfile.open(tgz, 'r:gz') as tf:
+              member = next(m for m in tf.getmembers() if m.name.endswith('bin/glslang') and m.isfile())
+              dst = bin_dir / 'glslang'
+              dst.write_bytes(tf.extractfile(member).read())
+              os.chmod(dst, 0o755)
+          val = bin_dir / 'glslangValidator'
+          if val.is_symlink() or val.exists():
+              val.unlink()
+          val.symlink_to('glslang')
+          tgz.unlink()
+          PYTHON
+            fi
+            glslangValidator --version
           fi
           python3 - "$BREW_PREFIX/bin/ipsw" <<'PYTHON'
           import hashlib, os, platform, sys, tarfile, urllib.request
