@@ -275,13 +275,40 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang
           BREW_PREFIX=$(brew --prefix)
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          RUSTUP_PREFIX=$(brew --prefix rustup)
-          UNIFDEF_PREFIX=$(brew --prefix unifdef)
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install --formula dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            RUSTUP_BIN_DIR="$(brew --prefix rustup)/bin"
+            UNIFDEF_PREFIX=$(brew --prefix unifdef)
+          else
+            # macos-26-intel already ships llvm@20, cmake, ninja, pkgconf, rustup, openssl@3, zstd.
+            # Avoid Homebrew source builds of full llvm/cmake/python@3.15 (via meson/dtc).
+            export HOMEBREW_NO_INSTALL_UPGRADE=1
+            export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            brew list --versions llvm@20 cmake ninja pkgconf openssl@3 zstd || true
+            brew install --formula lld@20 mtools bison unifdef
+            LLVM_PREFIX=$(brew --prefix llvm@20)
+            LLD_PREFIX=$(brew --prefix lld@20)
+            BISON_PREFIX=$(brew --prefix bison)
+            UNIFDEF_PREFIX=$(brew --prefix unifdef)
+            if command -v rustup >/dev/null 2>&1; then
+              RUSTUP_BIN_DIR=$(dirname "$(command -v rustup)")
+            elif [ -x "$HOME/.cargo/bin/rustup" ]; then
+              RUSTUP_BIN_DIR="$HOME/.cargo/bin"
+            else
+              brew install --formula rustup
+              RUSTUP_BIN_DIR="$(brew --prefix rustup)/bin"
+            fi
+            if ! command -v dtc >/dev/null 2>&1; then
+              git clone --depth 1 --branch v1.7.2 https://github.com/dgibson/dtc.git /tmp/dtc-src
+              make -C /tmp/dtc-src -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 \
+                EXTRA_CFLAGS="-Wno-error" BISON="$BISON_PREFIX/bin/bison" PREFIX="$BREW_PREFIX" install-bin
+              rm -rf /tmp/dtc-src
+            fi
+          fi
           python3 - "$BREW_PREFIX/bin/ipsw" <<'PYTHON'
           import hashlib, os, platform, sys, tarfile, urllib.request
           from pathlib import Path
@@ -306,18 +333,23 @@ jobs:
           ipsw version
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
-            echo "$RUSTUP_PREFIX/bin"
+            echo "$RUSTUP_BIN_DIR"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
             echo "$UNIFDEF_PREFIX/bin"
           } >> "$GITHUB_PATH"
-          export PATH="$RUSTUP_PREFIX/bin:$HOME/.cargo/bin:$BISON_PREFIX/bin:$UNIFDEF_PREFIX/bin:$PATH"
+          export PATH="$RUSTUP_BIN_DIR:$HOME/.cargo/bin:$BISON_PREFIX/bin:$UNIFDEF_PREFIX/bin:$PATH"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "$LLVM_PREFIX/bin/$name"
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
+          test -x "$LLD_PREFIX/bin/lld-link"
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          "$TOOLCHAIN_DIR/clang" --version
+          "$TOOLCHAIN_DIR/lld-link" --version
+          dtc --version
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
