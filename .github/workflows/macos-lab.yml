@@ -377,12 +377,26 @@ jobs:
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               RUSTUP_BIN_DIR="$HOME/.cargo/bin"
             fi
-            if ! command -v dtc >/dev/null 2>&1; then
+            if ! command -v dtc >/dev/null 2>&1 || ! fdtget -h >/dev/null 2>&1; then
               git clone --depth 1 --branch v1.7.2 https://github.com/dgibson/dtc.git /tmp/dtc-src
               make -C /tmp/dtc-src -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 \
-                EXTRA_CFLAGS="-Wno-error" BISON="$BISON_PREFIX/bin/bison" PREFIX="$BREW_PREFIX" install-bin
+                EXTRA_CFLAGS="-Wno-error" BISON="$BISON_PREFIX/bin/bison" PREFIX="$BREW_PREFIX" install-bin install-lib
+              if [ -f "$BREW_PREFIX/lib/libfdt.dylib.1" ]; then
+                chmod +w "$BREW_PREFIX/lib/libfdt.dylib.1"
+                install_name_tool -id "$BREW_PREFIX/lib/libfdt.dylib.1" "$BREW_PREFIX/lib/libfdt.dylib.1"
+                codesign --force --sign - "$BREW_PREFIX/lib/libfdt.dylib.1"
+              fi
+              for tool in fdtget fdtput fdtdump fdtoverlay dtc; do
+                if [ -x "$BREW_PREFIX/bin/$tool" ] && otool -L "$BREW_PREFIX/bin/$tool" | grep -q 'libfdt\.dylib\.1'; then
+                  chmod +w "$BREW_PREFIX/bin/$tool"
+                  install_name_tool -change libfdt.dylib.1 "$BREW_PREFIX/lib/libfdt.dylib.1" "$BREW_PREFIX/bin/$tool"
+                  codesign --force --sign - "$BREW_PREFIX/bin/$tool"
+                fi
+              done
               rm -rf /tmp/dtc-src
             fi
+            fdtget -h >/dev/null
+            fdtput -h >/dev/null
             if ! command -v mcopy >/dev/null 2>&1; then
               python3 - <<'PYTHON'
           import hashlib, urllib.request
