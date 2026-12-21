@@ -354,10 +354,11 @@ ramdisk_max_bytes = 197132288
 # DarwinBoot records where the payload RAM disk and the entry's initrd buffer lie in the firmware's memory map
 # (sysctl kern.boot_payload_memory).
 "loader_inputs" = true
-# XNU adopts the low bank through DarwinBoot's free-range table. Keep AudioProbe + 16K-aligned
-# ShengDisplayStandby DMA (0xd0000000:0x14000) and the high-bank prefix (0x880000000:0x280000000) outside VM.
+# XNU adopts the low bank through DarwinBoot's free-range table. Keep AudioProbe (0xd0000000:0x10000),
+# 16K-aligned ShengDisplayStandby (0xd0010000:0x4000), and ShengFastRpc low DMA (0xd0014000:0x4000 +
+# 0xd0020000:0x40000) plus the high-bank prefix (0x880000000:0x280000000) outside VM / GPU pool.
 "owned_memory_outside_ranges" = 64
-"owned_memory_outside_reserved" = ["0xd0000000:0x14000", "0x880000000:0x280000000"]
+"owned_memory_outside_reserved" = ["0xd0000000:0x60000", "0x880000000:0x280000000"]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 "target" = "macos27"

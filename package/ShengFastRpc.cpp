@@ -40,6 +40,10 @@ constexpr uint16_t kFrpcSids[3] = { 0x1003u, 0x1083u, 0x1063u };
 constexpr uint32_t kFrpcRxMax = 256u;
 constexpr uint32_t kFrpcRxQueue = 8u;
 constexpr size_t   kHeapBytes = FLIS_HEAP_MIN_BYTES; /* 256 KiB */
+/* Dedicated <4 GiB low-DRAM windows inside UEFI gap 0xCCF80000..0xD4D00000, reserved outside
+ * XNU VM and GpuMemoryPool in board.toml owned_memory_outside_reserved (0xd0000000:0x60000). */
+constexpr uint64_t kLowDmaPa  = 0xd0014000ull; /* 16 KiB */
+constexpr uint64_t kLowHeapPa = 0xd0020000ull; /* 256 KiB */
 constexpr uint32_t kAllocMagic = 0x534e5356u; /* 'SNSV' */
 
 struct AllocHdr {
@@ -55,6 +59,7 @@ struct Region {
 
 struct DmaBuf {
     IOBufferMemoryDescriptor *desc = nullptr;
+    IOMemoryMap *map = nullptr;
     uint8_t *va = nullptr;
     uint64_t pa = 0;
     size_t bytes = 0;
@@ -241,13 +246,16 @@ bool mapSmmuComputeCb3()
 
     const struct smmu_io io = { reinterpret_cast<void *>(gFrpc.smmu.va), smmuRd, smmuWr };
     uint32_t cbIdx = 0u;
+    uint32_t okMask = 0u;
     for (unsigned i = 0u; i < 3u; ++i) {
         struct smmu_plan plan = smmu_plan_bypass(&io, kFrpcSids[i], gFrpc.heap.pa, gFrpc.heap.bytes);
-        if (plan.error) return false;
-        const char *err = smmu_configure_bypass(&io, &plan, kFrpcSids[i]);
-        if (err) return false;
-        cbIdx = plan.bank;
+        const char *err = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kFrpcSids[i]);
+        if (!err) {
+            okMask |= (1u << i);
+            cbIdx = plan.bank;
+        }
     }
+    if ((okMask & 1u) == 0u) return false;
     wr32(gFrpc.smmu.va, 0x070u, 0u); /* TLBIALLNSNH */
     for (unsigned i = 0; i < 100; ++i) {
         if ((rd32(gFrpc.smmu.va, 0x074u) & 1u) == 0u) break;
@@ -255,7 +263,28 @@ bool mapSmmuComputeCb3()
     }
     gFrpc.smmuCb = cbIdx;
     gFrpc.smmuActive = true;
-    native_fastrpc_stats[2] = static_cast<int32_t>(cbIdx);
+    native_fastrpc_stats[2] = static_cast<int32_t>((okMask << 8) | (cbIdx & 0xffu));
+    return true;
+}
+
+bool mapLowDma(DmaBuf &d, uint64_t fixedPa, size_t bytes)
+{
+    const size_t allocBytes = (bytes < 16384u) ? 16384u : bytes;
+    IODeviceMemory *mem = IODeviceMemory::withRange(fixedPa, allocBytes);
+    if (!mem) return false;
+    d.map = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    mem->release();
+    if (!d.map) return false;
+    d.va = reinterpret_cast<uint8_t *>(d.map->getVirtualAddress());
+    if (!d.va) {
+        d.map->release();
+        d.map = nullptr;
+        return false;
+    }
+    d.pa = fixedPa;
+    d.bytes = allocBytes;
+    memset(d.va, 0, allocBytes);
+    cleanInvPoC(d.va, allocBytes);
     return true;
 }
 
@@ -458,11 +487,16 @@ void fastrpcThread(void *, wait_result_t)
     IOSleep(4000);
 
     bool dmaOk = false;
-    for (unsigned attempt = 0u; attempt < 5u && !dmaOk; ++attempt) {
-        if (attempt) IOSleep(1000);
-        if (!gFrpc.dma.desc && !allocDma32(gFrpc.dma, QCOM_FASTRPC_PAGE_SIZE)) continue;
-        if (!gFrpc.heap.desc && !allocDma32(gFrpc.heap, kHeapBytes)) continue;
+    if (mapLowDma(gFrpc.dma, kLowDmaPa, QCOM_FASTRPC_PAGE_SIZE) &&
+        mapLowDma(gFrpc.heap, kLowHeapPa, kHeapBytes)) {
         dmaOk = true;
+    } else {
+        for (unsigned attempt = 0u; attempt < 3u && !dmaOk; ++attempt) {
+            if (attempt) IOSleep(1000);
+            if (!gFrpc.dma.va && !allocDma32(gFrpc.dma, QCOM_FASTRPC_PAGE_SIZE)) continue;
+            if (!gFrpc.heap.va && !allocDma32(gFrpc.heap, kHeapBytes)) continue;
+            dmaOk = true;
+        }
     }
     if (!dmaOk) {
         native_fastrpc_stats[0] = -1;
