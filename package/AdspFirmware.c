@@ -123,7 +123,89 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
 struct sheng_fw {
     vnode_t vnode;
     struct modem_image *modem;
+    struct partition *part;
+    uint64_t part_size;
 };
+
+static uint16_t fw_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t fw_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t fw_le64(const uint8_t *p) {
+    return (uint64_t)fw_le32(p) | ((uint64_t)fw_le32(p + 4) << 32);
+}
+
+// Open a raw signed ELF/MBN stored directly in a UFS GPT partition (e.g. "part:keymaster_a").
+static int openRawPartElf(const char *name, struct partition **out_part, uint64_t *out_size)
+{
+    if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    if (!native_ufs_part_find(name, &lun, &first, &blocks) || !blocks) return ENOENT;
+    const uint64_t max_bytes = blocks * 4096ULL;
+    struct partition *p = IOMallocType(struct partition);
+    p->lun = lun;
+    p->first = first;
+    p->cached = UINT64_MAX;
+    if (!native_ufs_part_read(lun, first, 1, p->block)) {
+        IOFreeType(p, struct partition);
+        return EIO;
+    }
+    p->cached = 0;
+    const uint8_t *h = p->block;
+    if (h[0] != 0x7fu || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' || h[5] != 1u) {
+        IOFreeType(p, struct partition);
+        return EFTYPE;
+    }
+    uint64_t end = 0;
+    if (h[4] == 2u) {
+        const uint64_t phoff = fw_le64(h + 32), shoff = fw_le64(h + 40);
+        const uint16_t phent = fw_le16(h + 54), phnum = fw_le16(h + 56);
+        const uint16_t shent = fw_le16(h + 58), shnum = fw_le16(h + 60);
+        if (phent < 56u || !phnum || phoff > 4096u || (uint64_t)phnum * phent > 4096u - phoff) {
+            IOFreeType(p, struct partition);
+            return EFTYPE;
+        }
+        end = phoff + (uint64_t)phnum * phent;
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const uint8_t *ph = h + phoff + (uint64_t)i * phent;
+            const uint64_t off = fw_le64(ph + 8), fsz = fw_le64(ph + 32);
+            if (fsz && off <= max_bytes && fsz <= max_bytes - off && off + fsz > end) end = off + fsz;
+        }
+        if (shoff && shnum && shent) {
+            const uint64_t sh_span = (uint64_t)shnum * shent;
+            if (shoff <= max_bytes && sh_span <= max_bytes - shoff && shoff + sh_span > end) end = shoff + sh_span;
+        }
+    } else if (h[4] == 1u) {
+        const uint64_t phoff = fw_le32(h + 28), shoff = fw_le32(h + 32);
+        const uint16_t phent = fw_le16(h + 42), phnum = fw_le16(h + 44);
+        const uint16_t shent = fw_le16(h + 46), shnum = fw_le16(h + 48);
+        if (phent < 32u || !phnum || phoff > 4096u || (uint64_t)phnum * phent > 4096u - phoff) {
+            IOFreeType(p, struct partition);
+            return EFTYPE;
+        }
+        end = phoff + (uint64_t)phnum * phent;
+        for (uint16_t i = 0; i < phnum; ++i) {
+            const uint8_t *ph = h + phoff + (uint64_t)i * phent;
+            const uint64_t off = fw_le32(ph + 4), fsz = fw_le32(ph + 16);
+            if (fsz && off <= max_bytes && fsz <= max_bytes - off && off + fsz > end) end = off + fsz;
+        }
+        if (shoff && shnum && shent) {
+            const uint64_t sh_span = (uint64_t)shnum * shent;
+            if (shoff <= max_bytes && sh_span <= max_bytes - shoff && shoff + sh_span > end) end = shoff + sh_span;
+        }
+    } else {
+        IOFreeType(p, struct partition);
+        return EFTYPE;
+    }
+    if (end < 64u || end > max_bytes) {
+        IOFreeType(p, struct partition);
+        return EFTYPE;
+    }
+    *out_part = p;
+    *out_size = end;
+    return 0;
+}
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 {
@@ -131,6 +213,9 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
     int error;
     if (!strncmp(path, "modem:", 6)) {
         error = openModem(path + 6, &fw->modem, size);
+    } else if (!strncmp(path, "part:", 5)) {
+        error = openRawPartElf(path + 5, &fw->part, &fw->part_size);
+        if (!error) *size = fw->part_size;
     } else {
         vfs_context_t ctx = vfs_context_kernel();
         struct vnode_attr va;
@@ -156,6 +241,10 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct sheng_fw *fw = handle;
     if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (fw->part) {
+        if (offset > fw->part_size || length > fw->part_size - offset) return EIO;
+        return partitionRead(fw->part, offset, to, length);
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {
@@ -177,6 +266,7 @@ void sheng_fw_close(void *handle)
     struct sheng_fw *fw = handle;
     if (!fw) return;
     if (fw->modem) IOFreeType(fw->modem, struct modem_image);
+    if (fw->part) IOFreeType(fw->part, struct partition);
     if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
     IOFreeType(fw, struct sheng_fw);
 }

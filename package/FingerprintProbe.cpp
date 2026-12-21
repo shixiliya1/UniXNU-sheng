@@ -629,9 +629,22 @@ errno_t loadKmTa() {
     IOLockUnlock(gFp.cmdLock);
     if (already) return 0;
 
+    static const char *const kKmTaPaths[] = {
+        "/private/var/ngpu/firmware/qcom/sm8550/sheng/keymint.mbn",
+        "part:keymaster_a",
+        "part:keymaster_b",
+        "part:keymint_a",
+        "part:keymint_b",
+        "modem:keymint",
+    };
     void *file = nullptr;
     uint64_t fwSize = 0;
-    const int openRc = sheng_fw_open("/private/var/ngpu/firmware/qcom/sm8550/sheng/keymint.mbn", &file, &fwSize);
+    int openRc = ENOENT;
+    for (unsigned p = 0; p < (sizeof kKmTaPaths / sizeof kKmTaPaths[0]) && !file; ++p) {
+        openRc = sheng_fw_open(kKmTaPaths[p], &file, &fwSize);
+        if (openRc == 0 && file && fwSize && fwSize <= kFpQseeInBytes - 4096u) break;
+        if (file) { sheng_fw_close(file); file = nullptr; }
+    }
     if (openRc != 0 || !file || !fwSize || fwSize > kFpQseeInBytes - 4096u) {
         if (file) sheng_fw_close(file);
         return openRc ? openRc : EINVAL;
