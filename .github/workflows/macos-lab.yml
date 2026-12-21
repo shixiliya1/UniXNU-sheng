@@ -364,6 +364,11 @@ jobs:
             LLD_PREFIX="$BREW_PREFIX/opt/lld@20"
             BISON_PREFIX="$BREW_PREFIX/opt/bison"
             UNIFDEF_PREFIX="$BREW_PREFIX/opt/unifdef"
+            # UniXNU / NativeMetal / device scripts probe /opt/homebrew/opt/{llvm,lld} and /usr/local/opt/{llvm,lld}.
+            ln -sfn "$LLVM_PREFIX" "$BREW_PREFIX/opt/llvm"
+            ln -sfn "$LLD_PREFIX" "$BREW_PREFIX/opt/lld"
+            test -x /opt/homebrew/opt/llvm/bin/llvm-objcopy
+            test -x /opt/homebrew/opt/lld/bin/ld.lld
             if command -v rustup >/dev/null 2>&1; then
               RUSTUP_BIN_DIR=$(dirname "$(command -v rustup)")
             elif [ -x "$HOME/.cargo/bin/rustup" ]; then
