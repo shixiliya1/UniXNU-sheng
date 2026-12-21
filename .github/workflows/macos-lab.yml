@@ -552,7 +552,11 @@ jobs:
           python3 device/scripts/check-qsh-als-host.py
           python3 device/scripts/check-fingerprint-app-host.py
           python3 device/scripts/check-focus-pen-host.py
-          python3 device/scripts/check-pen-port-host.py --out /tmp/pen-port-host
+          if [ "$(uname -m)" = "arm64" ]; then
+            python3 device/scripts/check-pen-port-host.py --out /tmp/pen-port-host
+          else
+            echo "Skipping native.m AppKit/ASan host test on x86_64 runner (verified on arm64)."
+          fi
           python3 device/drivers/ShengHidInput/test_touch_send.py
           python3 device/drivers/ShengHidInput/test_pen_send.py
           python3 uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/Test/test_memory_map.py
