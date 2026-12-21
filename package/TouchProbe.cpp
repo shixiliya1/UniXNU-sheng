@@ -936,15 +936,46 @@ static void touchThread(void *, wait_result_t) {
         uint64_t lastPenPollNs = 0;
         const auto setPenSwitch = [&](bool enable) {
             const uint8_t model = enable ? static_cast<uint8_t>(penModel & 0xffu) : 0x00u;
-            const uint8_t command[] = {0x7b, model};
             const uint32_t addr = s->chip.map->event_buf + NVT_EVENT_HOST_CMD;
             uint8_t status = 0xff;
             int result = NVT_ERR_TIMEOUT;
-            for (unsigned attempt = 0; attempt != 3; ++attempt) {
-                if (nvt_write(&s->chip, addr, command, sizeof command)) break;
-                IOSleep(11);
-                if (nvt_read(&s->chip, addr, &status, 1)) break;
-                if (status == 0) { result = 0; break; }
+            if (enable) {
+                // NT36532E (M80p / Gen2) locks finger-only mode via cmd 0x04=0 at scan start
+                // (ShengNovatekTouch PR #8 / SharkyWoA NvtProtocol.c:nvt_enable_m80p). Both
+                // cmd 0x04=1 (unlock THP pen scan) and {0x7b, model} (select protocol) are required.
+                result = nvt_set_custom_cmd(&s->chip, 0x04, 0x01);
+                if (result == 0) {
+                    const uint8_t command[] = {0x7b, model};
+                    result = NVT_ERR_TIMEOUT;
+                    for (unsigned attempt = 0; attempt != 10; ++attempt) {
+                        status = 0xff;
+                        if (nvt_write(&s->chip, addr, command, sizeof command)) {
+                            result = NVT_ERR_BUS;
+                            break;
+                        }
+                        IOSleep(10);
+                        if (nvt_read(&s->chip, addr, &status, 1)) {
+                            result = NVT_ERR_BUS;
+                            break;
+                        }
+                        if (status == 0) { result = 0; break; }
+                    }
+                    if (result != 0) {
+                        (void)nvt_set_custom_cmd(&s->chip, 0x04, 0x00);
+                    }
+                } else {
+                    status = 0xfe;
+                }
+            } else {
+                const uint8_t command[] = {0x7b, 0x00};
+                for (unsigned attempt = 0; attempt != 3; ++attempt) {
+                    status = 0xff;
+                    if (nvt_write(&s->chip, addr, command, sizeof command)) break;
+                    IOSleep(10);
+                    if (nvt_read(&s->chip, addr, &status, 1)) break;
+                    if (status == 0) break;
+                }
+                result = nvt_set_custom_cmd(&s->chip, 0x04, 0x00);
             }
             native_pen_thp_diag[4] = ((static_cast<uint32_t>(model) & 0xffu) << 16) |
                 ((static_cast<uint32_t>(result) & 0xffu) << 8) | status;
@@ -1003,7 +1034,7 @@ static void touchThread(void *, wait_result_t) {
         int stuckAnchorX = 0, stuckAnchorY = 0;
         const auto syncModes = [&]() {
             const bool resting = touchResting();
-            if (!fingerModeConfirmed) {
+            if (!fingerModeConfirmed && !penScanActive) {
                 const int rc = nvt_set_custom_cmd(&s->chip, 0x04, 0x00);
                 appliedCharger = appliedResponse = -1;
                 if (rc) return rc;
@@ -1033,6 +1064,7 @@ static void touchThread(void *, wait_result_t) {
             if (wantPenScan && !penScanActive) {
                 if (setPenSwitch(true)) {
                     penScanActive = true;
+                    fingerModeConfirmed = false;
                     auxFrameRun = 0;
                 }
             } else if (!wantPenScan && penScanActive) {

@@ -192,9 +192,13 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CT
 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
+extern char native_qrtr_text[96] __attribute__((weak_import));
 static int unixnu_als SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[384];
+  char text[768];
   size_t at = 0;
   if (&native_als_stats && at + 16 < sizeof text) {
     const volatile int32_t *a = native_als_stats;
@@ -211,6 +215,32 @@ static int unixnu_als SYSCTL_HANDLER_ARGS {
         "als-hid: st=%d open=%d copy=%d disp=%d setp=%d ri=%d lux=%d err=%d\n";
     int n = snprintf(text + at, sizeof text - at, f_als_hid,
                      h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_fastrpc_stats && at + 16 < sizeof text) {
+    const volatile int32_t *f = native_fastrpc_stats;
+    static const char f_frpc[] BDE_DC =
+        "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=0x%x heap=0x%x up=%d hdl=0x%x tx=%d sc=0x%x ro=%d\n";
+    int n = snprintf(text + at, sizeof text - at, f_frpc,
+                     f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                     (unsigned)f[8], (unsigned)f[9], f[10], (unsigned)f[11], f[12], (unsigned)f[13], f[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_tftp_stats && at + 16 < sizeof text) {
+    const volatile int32_t *t = native_tftp_stats;
+    static const char f_tftp[] BDE_DC =
+        "tftp: att=%d rrq=%d wrq=%d srv=%d enoent=%d rx=%d\n";
+    int n = snprintf(text + at, sizeof text - at, f_tftp,
+                     t[0], t[1], t[2], t[3], t[4], t[5]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_qrtr_stats && at + 16 < sizeof text) {
+    const volatile int32_t *q = native_qrtr_stats;
+    static const char f_qrtr[] BDE_DC =
+        "qrtr: st=%d in=%d data=%d bad=%d out=%d loc=%d/%d node=%d svcs=%d %.95s\n";
+    int n = snprintf(text + at, sizeof text - at, f_qrtr,
+                     q[0], q[1], q[2], q[3], q[4], q[6], q[7], q[8], q[9],
+                     (&native_qrtr_text && native_qrtr_text[0]) ? native_qrtr_text : "-");
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (!at) return ENOTSUP;
