@@ -183,6 +183,27 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Free disk space and tune concurrency on macos-26-intel
+        if: runner.arch == 'X64'
+        run: |
+          df -h /
+          ACTIVE_XCODE=$(python3 -c 'import os; print(os.path.realpath(os.environ["DEVELOPER_DIR"].removesuffix("/Contents/Developer")))')
+          echo "Keeping active Xcode: $ACTIVE_XCODE"
+          for app in /Applications/Xcode*.app; do
+            [ -e "$app" ] || continue
+            [ -L "$app" ] && continue
+            REAL=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$app")
+            if [ "$REAL" != "$ACTIVE_XCODE" ]; then
+              echo "Removing unused $app"
+              sudo rm -rf "$app"
+            fi
+          done
+          sudo rm -rf /Users/runner/Library/Android/sdk /usr/local/share/dotnet || true
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          echo "JOBS=2" >> "$GITHUB_ENV"
+          echo "UNIXNU_IPSW_JOBS=4" >> "$GITHUB_ENV"
+          df -h /
+
       - name: Restore NativeMetal v2 build cache
         id: build-cache
         uses: actions/cache/restore@v4
