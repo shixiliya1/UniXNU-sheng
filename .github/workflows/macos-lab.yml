@@ -285,22 +285,84 @@ jobs:
             UNIFDEF_PREFIX=$(brew --prefix unifdef)
           else
             # macos-26-intel already ships llvm@20, cmake, ninja, pkgconf, rustup, openssl@3, zstd.
-            # Avoid Homebrew source builds of full llvm/cmake/python@3.15 (via meson/dtc).
-            export HOMEBREW_NO_INSTALL_UPGRADE=1
-            export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-            brew list --versions llvm@20 cmake ninja pkgconf openssl@3 zstd || true
-            brew install --formula lld@20 mtools bison unifdef
+            # Fetch prebuilt Sonoma x86_64 bottles directly from GHCR (zero Homebrew source builds!)
+            # and build only tiny dtc + mtools directly (~20s total).
             LLVM_PREFIX=$(brew --prefix llvm@20)
-            LLD_PREFIX=$(brew --prefix lld@20)
-            BISON_PREFIX=$(brew --prefix bison)
-            UNIFDEF_PREFIX=$(brew --prefix unifdef)
+            test -x "$LLVM_PREFIX/bin/clang"
+            test -f "$LLVM_PREFIX/lib/libLLVM.dylib"
+            python3 - "$BREW_PREFIX" <<'PYTHON'
+          import json, os, shutil, subprocess, sys, tarfile, urllib.request
+          from pathlib import Path
+
+          prefix = Path(sys.argv[1])
+          cellar = prefix / 'Cellar'
+          opt = prefix / 'opt'
+          cellar.mkdir(parents=True, exist_ok=True)
+          opt.mkdir(parents=True, exist_ok=True)
+
+          for pkg in ('lld@20', 'bison', 'unifdef'):
+              meta = json.loads(urllib.request.urlopen(f'https://formulae.brew.sh/api/formula/{pkg}.json', timeout=30).read())
+              son = meta['bottle']['stable']['files']['sonoma']
+              req = urllib.request.Request(son['url'], headers={'Authorization': 'Bearer QQ=='})
+              tgz = Path(f'/tmp/{pkg}.tar.gz')
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  tgz.write_bytes(resp.read())
+              with tarfile.open(tgz, 'r:gz') as tf:
+                  top_dirs = sorted({m.name.split('/')[0] for m in tf.getmembers() if m.name})
+                  assert len(top_dirs) == 1, f'unexpected bottle layout for {pkg}: {top_dirs}'
+                  existing = cellar / top_dirs[0]
+                  if existing.exists():
+                      subprocess.run(['chmod', '-R', 'u+w', str(existing)], check=False)
+                      shutil.rmtree(existing)
+                  tf.extractall(cellar, filter='tar')
+              tgz.unlink()
+              pkg_dir = cellar / top_dirs[0]
+              versions = sorted([p for p in pkg_dir.iterdir() if p.is_dir()])
+              assert versions, f'no version dir in {pkg_dir}'
+              ver_dir = versions[-1]
+              opt_link = opt / pkg
+              if opt_link.is_symlink() or opt_link.exists():
+                  opt_link.unlink()
+              opt_link.symlink_to(ver_dir)
+              for root, _, files in os.walk(ver_dir):
+                  for fn in files:
+                      fp = Path(root) / fn
+                      if fp.is_symlink() or not fp.is_file():
+                          continue
+                      if not (fp.suffix == '.dylib' or '/bin/' in str(fp)):
+                          continue
+                      magic = fp.read_bytes()[:4]
+                      if magic not in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe'):
+                          continue
+                      out = subprocess.check_output(['otool', '-L', str(fp)], text=True)
+                      changed = False
+                      os.chmod(fp, fp.stat().st_mode | 0o200)
+                      for line in out.splitlines()[1:]:
+                          dep = line.strip().split(' ', 1)[0]
+                          if '@@HOMEBREW_PREFIX@@' in dep or '@@HOMEBREW_CELLAR@@' in dep:
+                              new_dep = dep.replace('@@HOMEBREW_PREFIX@@', str(prefix)).replace('@@HOMEBREW_CELLAR@@', str(cellar))
+                              subprocess.run(['install_name_tool', '-change', dep, new_dep, str(fp)], check=True)
+                              changed = True
+                      if fp.suffix == '.dylib':
+                          did = subprocess.check_output(['otool', '-D', str(fp)], text=True).splitlines()
+                          if len(did) >= 2 and ('@@HOMEBREW_PREFIX@@' in did[1] or '@@HOMEBREW_CELLAR@@' in did[1]):
+                              new_id = did[1].strip().replace('@@HOMEBREW_PREFIX@@', str(prefix)).replace('@@HOMEBREW_CELLAR@@', str(cellar))
+                              subprocess.run(['install_name_tool', '-id', new_id, str(fp)], check=True)
+                              changed = True
+                      if changed:
+                          subprocess.run(['codesign', '--force', '--sign', '-', str(fp)], check=True)
+              print(f'Installed prebuilt sonoma bottle: {pkg} -> {ver_dir}')
+          PYTHON
+            LLD_PREFIX="$BREW_PREFIX/opt/lld@20"
+            BISON_PREFIX="$BREW_PREFIX/opt/bison"
+            UNIFDEF_PREFIX="$BREW_PREFIX/opt/unifdef"
             if command -v rustup >/dev/null 2>&1; then
               RUSTUP_BIN_DIR=$(dirname "$(command -v rustup)")
             elif [ -x "$HOME/.cargo/bin/rustup" ]; then
               RUSTUP_BIN_DIR="$HOME/.cargo/bin"
             else
-              brew install --formula rustup
-              RUSTUP_BIN_DIR="$(brew --prefix rustup)/bin"
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              RUSTUP_BIN_DIR="$HOME/.cargo/bin"
             fi
             if ! command -v dtc >/dev/null 2>&1; then
               git clone --depth 1 --branch v1.7.2 https://github.com/dgibson/dtc.git /tmp/dtc-src
@@ -308,6 +370,34 @@ jobs:
                 EXTRA_CFLAGS="-Wno-error" BISON="$BISON_PREFIX/bin/bison" PREFIX="$BREW_PREFIX" install-bin
               rm -rf /tmp/dtc-src
             fi
+            if ! command -v mcopy >/dev/null 2>&1; then
+              python3 - <<'PYTHON'
+          import hashlib, urllib.request
+          from pathlib import Path
+          expected = '7f078accae7551c6b3a316ccd8296357329f7bbbc09583dcd1a2bbaeb081a7a4'
+          dst = Path('/tmp/mtools-4.0.50.tar.gz')
+          for url in (
+              'https://ftpmirror.gnu.org/mtools/mtools-4.0.50.tar.gz',
+              'https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz',
+          ):
+              try:
+                  urllib.request.urlretrieve(url, dst)
+                  if hashlib.sha256(dst.read_bytes()).hexdigest() == expected:
+                      break
+              except Exception:
+                  pass
+          assert hashlib.sha256(dst.read_bytes()).hexdigest() == expected, 'mtools sha256 mismatch'
+          PYTHON
+              tar -xzf /tmp/mtools-4.0.50.tar.gz -C /tmp
+              (
+                cd /tmp/mtools-4.0.50
+                ./configure --prefix="$BREW_PREFIX" --without-x
+                make -j"$(sysctl -n hw.ncpu)"
+                make install
+              )
+              rm -rf /tmp/mtools-4.0.50 /tmp/mtools-4.0.50.tar.gz
+            fi
+            mcopy --version
           fi
           python3 - "$BREW_PREFIX/bin/ipsw" <<'PYTHON'
           import hashlib, os, platform, sys, tarfile, urllib.request
