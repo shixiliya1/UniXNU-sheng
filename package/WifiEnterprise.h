@@ -7,15 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
-#ifndef NW_EAP_AKM_WPA_8021X
-enum {
-  NW_EAP_AKM_WPA_8021X        = 1u << 0,
-  NW_EAP_AKM_RSN_8021X        = 1u << 1,
-  NW_EAP_AKM_RSN_8021X_SHA256 = 1u << 2,
-  NW_EAP_AKM_SUITE_B_192      = 1u << 3,
-};
-#endif
+#include "nw_abi.h"
 
 static inline uint16_t sheng_ent_u16_le(const uint8_t *p) {
   return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
