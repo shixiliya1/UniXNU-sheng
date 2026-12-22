@@ -960,15 +960,15 @@ int apple80211(bool set, apple80211req &rq) {
     case kLocale: case kCountryCode: case kPmkCache: case kClearPmkCache: return 0;
     case kAuthType: {
       uint32_t at[4] = { 1, 1, 0, 0 };
-      if (rq.req_len >= 12 && rq.req_data) {
+      if (rq.req_len >= 12u && rq.req_data) {
         if (copy_in(rq, at, rq.req_len < sizeof at ? rq.req_len : sizeof at)) return EFAULT;
-        if (at[0] == 1) { gAuthLower = at[1] ? at[1] : 1; gAuthUpper = at[2]; gPendingAuthUpper = at[2]; }
+        if (at[0] == 1u) { gAuthLower = at[1] ? at[1] : 1u; gAuthUpper = at[2]; gPendingAuthUpper = at[2]; }
       }
       return 0;
     }
     case kCipherKey: {
-      if (!rq.req_data || rq.req_len < 0x10) return 0;
-      const size_t copyLen = rq.req_len < 256 ? rq.req_len : 256;
+      if (!rq.req_data || rq.req_len < 0x10u) return 0;
+      const size_t copyLen = rq.req_len < 256u ? rq.req_len : 256u;
       if (copy_in(rq, out.raw, copyLen)) return EFAULT;
       uint8_t pmk[32], ea[6]; int hasBssid = 0;
       int kind = sheng_wifi_parse_cipher_key(out.raw, copyLen, pmk, ea, &hasBssid);
@@ -1063,7 +1063,7 @@ int apple80211(bool set, apple80211req &rq) {
       nw_bss_info b; const int count = nw_wifi_bss_count();
       for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
         size_t ieLen = 0;
-        (void)sheng_wifi_extract_rsn_ie(b.ie, b.ie_len, out.raw, 258, &ieLen);
+        (void)sheng_wifi_extract_rsn_ie(b.ie, b.ie_len, out.raw, 258u, &ieLen);
         if (ieLen) return answer_bytes(rq, out.raw, static_cast<uint32_t>(ieLen));
         break;
       }
@@ -1134,7 +1134,7 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
     // Always surface EOPNOTSUPP / EINVAL across all req_type values (0..65535), bounded to 64 error lines.
     static unsigned errShown;
-    const bool notableErr = (e == EOPNOTSUPP || e == EINVAL) && errShown < 64;
+    const bool notableErr = (e == EOPNOTSUPP || e == EINVAL) && errShown < 64u;
     if (notableErr) ++errShown;
     if (!repeat && (shown < 300 || first || joinState || notableErr)) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
     return e;

@@ -18,6 +18,7 @@
 // The WiFi module's own registry classes (WifiNet.cpp) are named like IONetworkingFamily's and cannot register next to them.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
@@ -608,6 +609,10 @@ public:
         if (enabled && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
     }
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
+    void notifyAuthReady() {
+        messageClients(kIOMessageServicePropertyChange);
+        if (interface) interface->messageClients(kIOMessageServicePropertyChange);
+    }
     void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
     bool enabled = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
@@ -732,9 +737,7 @@ extern "C" void sheng_ethernet_wifi_speed(uint64_t bps)
 extern "C" void sheng_ethernet_wifi_notify_auth_ready(void)
 {
     ShengEthernet *controller = gController;
-    if (!controller) return;
-    controller->messageClients(kIOMessageServicePropertyChange);
-    if (controller->interface) controller->interface->messageClients(kIOMessageServicePropertyChange);
+    if (controller) controller->notifyAuthReady();
 }
 // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
 extern "C" ifnet_t sheng_ethernet_ifnet(void)
