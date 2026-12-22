@@ -32,6 +32,10 @@ extern "C" {
 #define QSH_MSGID_STD_SENSOR_CFG        513u
 #define QSH_MSGID_STD_ON_CHANGE_CFG     514u
 #define QSH_MSGID_STD_SENSOR_EVENT      1025u
+#define QSH_MSGID_STD_ERROR_EVENT       130u
+#define QSH_CLIENT_PROC_APSS            1u  /* SNS_STD_CLIENT_PROCESSOR_APSS */
+#define QSH_DELIVERY_WAKEUP             0u  /* SNS_CLIENT_DELIVERY_WAKEUP */
+#define QSH_DELIVERY_NO_WAKEUP          1u  /* SNS_CLIENT_DELIVERY_NO_WAKEUP */
 
 /* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng, SharkyWoA g_PctToDbv[0] = DBV 100) */
 #define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
@@ -118,10 +122,10 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     /* field 2: fixed32 msg_id (I32 wire type per sns_client.proto) */
     qshpb_put_fixed32(&w, 2u, msg_id);
 
-    /* field 3: suspend_config { client_proc_type=0 APSS, delivery_type=1 NO_WAKEUP } */
+    /* field 3: suspend_config { client_proc_type=1 APSS, delivery_type=1 NO_WAKEUP } */
     qshpb_submsg_begin(&w, 3u, &m3);
-    qshpb_put_uint64(&w, 1u, 0u);
-    qshpb_put_uint64(&w, 2u, 1u);
+    qshpb_put_uint64(&w, 1u, QSH_CLIENT_PROC_APSS);
+    qshpb_put_uint64(&w, 2u, QSH_DELIVERY_NO_WAKEUP);
     qshpb_submsg_end(&w, m3);
 
     /* field 4: sns_std_request { bytes payload = 2; } */
@@ -143,7 +147,7 @@ static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const c
     while (data_type && data_type[slen]) slen++;
     qshpb_writer_init(&iw, inner, sizeof inner);
     qshpb_put_bytes(&iw, 1u, (const uint8_t *)data_type, slen);
-    qshpb_put_bool(&iw, 2u, 0); /* register_updates = false */
+    qshpb_put_bool(&iw, 2u, 1); /* register_updates = true */
     qshpb_put_bool(&iw, 3u, 1); /* default_only = true */
     if (iw.err != QSHPB_OK) return 0u;
     return qsh_pb_encode_client_req(out, cap, s, QSH_MSGID_SUID_REQ, inner, iw.pos);
@@ -152,6 +156,14 @@ static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const c
 static inline size_t qsh_pb_encode_on_change_enable(uint8_t *out, size_t cap, QshSuid sensor_suid)
 {
     return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_STD_ON_CHANGE_CFG, NULL, 0u);
+}
+
+static inline size_t qsh_pb_encode_stream_enable(uint8_t *out, size_t cap, QshSuid sensor_suid)
+{
+    /* sns_std_sensor_config: field 1 sample_rate (fixed32 float) = 1.0f (0x3f800000) */
+    static const uint8_t kStreamCfg[5] = { 0x0du, 0x00u, 0x00u, 0x80u, 0x3fu };
+    return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_STD_SENSOR_CFG,
+                                    kStreamCfg, sizeof kStreamCfg);
 }
 
 static inline size_t qsh_pb_encode_client_disable(uint8_t *out, size_t cap, QshSuid sensor_suid)
@@ -214,8 +226,47 @@ static inline int qsh_qmi_extract_ind_pb(const uint8_t *qmi, size_t qmi_len,
     return found_pb ? 0 : -6;
 }
 
+static inline int qsh_qmi_parse_sns_resp(const uint8_t *qmi, size_t qmi_len, uint32_t *err_out)
+{
+    if (err_out) *err_out = 0u;
+    if (!qmi || qmi_len < 7u) return -1;
+    uint8_t type = qmi[0];
+    uint16_t msg_id = qsh_rd16(qmi + 3);
+    uint16_t msg_len = qsh_rd16(qmi + 5);
+    if (type != QSH_QMI_TYPE_RESP) return -2;
+    if (msg_id != QSH_SNS_CLIENT_REQ_MSG) return -3;
+    if (7u + (size_t)msg_len > qmi_len) return -4;
+
+    uint32_t first_err = 0u;
+    size_t pos = 7u, end = 7u + (size_t)msg_len;
+    while (pos + 3u <= end) {
+        uint8_t tag = qmi[pos];
+        uint16_t len = qsh_rd16(qmi + pos + 1);
+        pos += 3u;
+        if (pos + len > end) return -5;
+        if (tag == 0x02u && len >= 4u) {
+            uint16_t res = qsh_rd16(qmi + pos);
+            uint16_t err = qsh_rd16(qmi + pos + 2u);
+            if (res != 0u && first_err == 0u) {
+                first_err = err ? (uint32_t)err : (uint32_t)res;
+            }
+        } else if (tag == 0x11u && len >= 4u) {
+            uint32_t r11 = qsh_rd32(qmi + pos);
+            if (r11 != 0u && first_err == 0u) {
+                first_err = r11;
+            }
+        }
+        pos += len;
+    }
+    if (err_out) *err_out = first_err;
+    return 0;
+}
+
 typedef struct {
     QshSuid src_suid;
+    uint32_t last_msg_id;
+    int has_error_event;
+    uint32_t error_code;
     int has_suid_resp;
     char suid_data_type[32];
     QshSuid found_suid;
@@ -265,6 +316,10 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
             while ((rc = qshpb_next_field(&ev, &ef, &ew)) == QSHPB_OK) {
                 if (ef == 1u && ew == QSHPB_WT_I32) {
                     if (qshpb_get_fixed32(&ev, ew, &msg_id) != QSHPB_OK) return -1;
+                } else if (ef == 1u && ew == QSHPB_WT_VARINT) {
+                    uint64_t mv = 0;
+                    if (qshpb_get_uint64(&ev, ew, &mv) != QSHPB_OK) return -1;
+                    msg_id = (uint32_t)mv;
                 } else if (ef == 3u && ew == QSHPB_WT_LEN) {
                     if (qshpb_get_bytes(&ev, ew, &pay, &plen) != QSHPB_OK) return -1;
                 } else {
@@ -272,6 +327,7 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 }
             }
             if (rc != QSHPB_END) return -1;
+            if (msg_id != 0u) out->last_msg_id = msg_id;
             if (msg_id == QSH_MSGID_SUID_EVENT && pay && plen > 0u) {
                 qshpb_reader sr;
                 qshpb_reader_init(&sr, pay, plen);
@@ -298,6 +354,7 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 qshpb_reader dr;
                 qshpb_reader_init(&dr, pay, plen);
                 uint32_t df = 0, dw = 0;
+                out->data_count = 0u;
                 while ((rc = qshpb_next_field(&dr, &df, &dw)) == QSHPB_OK) {
                     if (df == 1u && dw == QSHPB_WT_LEN) {
                         const uint8_t *fp = NULL;
@@ -323,6 +380,21 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                     }
                 }
                 if (rc != QSHPB_END) return -1;
+            } else if (msg_id == QSH_MSGID_STD_ERROR_EVENT && pay && plen > 0u) {
+                qshpb_reader er;
+                qshpb_reader_init(&er, pay, plen);
+                uint32_t erf = 0, erw = 0;
+                while ((rc = qshpb_next_field(&er, &erf, &erw)) == QSHPB_OK) {
+                    if (erf == 1u && erw == QSHPB_WT_VARINT) {
+                        uint64_t code = 0;
+                        if (qshpb_get_uint64(&er, erw, &code) != QSHPB_OK) return -1;
+                        out->error_code = (uint32_t)code;
+                    } else {
+                        if (qshpb_skip(&er, erw) != QSHPB_OK) return -1;
+                    }
+                }
+                if (rc != QSHPB_END) return -1;
+                out->has_error_event = 1;
             }
         } else {
             if (qshpb_skip(&r, w) != QSHPB_OK) return -1;

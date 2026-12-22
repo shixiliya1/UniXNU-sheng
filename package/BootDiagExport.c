@@ -191,6 +191,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CT
             d_touch_diag);
 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_diag[8] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
@@ -207,6 +208,14 @@ static int unixnu_als SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_als,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_als_diag && at + 16 < sizeof text) {
+    const volatile uint32_t *d = native_als_diag;
+    static const char f_als_qsh[] BDE_DC =
+        "als-qsh: resp=%u qerr=%u imsg=%u snserr=%u suid=%08x%08x mis=%u raw=%08x\n";
+    int n = snprintf(text + at, sizeof text - at, f_als_qsh,
+                     d[0], d[1], d[2], d[3], d[5], d[4], d[6], d[7]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_als_hid_stats && at + 16 < sizeof text) {
