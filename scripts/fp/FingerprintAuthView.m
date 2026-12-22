@@ -6,6 +6,7 @@
 #import <SecurityInterface/SFAuthorizationPluginView.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
+#import <os/log.h>
 #import <stdatomic.h>
 #import <string.h>
 #import <sys/socket.h>
@@ -16,6 +17,15 @@
 #import "FingerprintTicket.h"
 
 #define SHENG_FP_SOCK_PATH "/var/run/org.unixnu.sheng-fingerprint.sock"
+
+static os_log_t sheng_fp_auth_log(void) {
+    static os_log_t log = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("org.unixnu.sheng-fingerprint", "authview");
+    });
+    return log;
+}
 
 static int sheng_fp_connect_daemon(int timeout_sec) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -105,7 +115,6 @@ static NSData *sheng_fp_read_line(int fd) {
         _isAdmin = isAdmin;
         atomic_init(&_activeFd, -1);
         atomic_init(&_finished, 0);
-        [self buildView];
     }
     return self;
 }
@@ -187,18 +196,20 @@ static NSData *sheng_fp_read_line(int fd) {
 
 - (NSView *)viewForType:(SFViewType)inType {
     (void)inType;
+    if (!_container) [self buildView];
     return _container;
 }
 
-- (NSView *)firstKeyView { return _passwordButton; }
-- (NSView *)lastKeyView { return _passwordButton; }
-- (NSResponder *)firstResponder { return _passwordButton; }
+- (NSView *)firstKeyView { if (!_container) [self buildView]; return _passwordButton; }
+- (NSView *)lastKeyView { if (!_container) [self buildView]; return _passwordButton; }
+- (NSResponder *)firstResponder { if (!_container) [self buildView]; return _passwordButton; }
 
 - (void)setEnabled:(BOOL)inEnabled {
     _passwordButton.enabled = inEnabled;
 }
 
 - (void)willActivateWithUser:(NSDictionary *)inUserInformation {
+    if (!_container) [self buildView];
     if (!_isAdmin && _userLabel) {
         NSString *name = inUserInformation[SFAuthorizationPluginViewUserNameKey];
         if (!name.length) name = inUserInformation[SFAuthorizationPluginViewUserShortNameKey];
@@ -207,6 +218,7 @@ static NSData *sheng_fp_read_line(int fd) {
 }
 
 - (void)didActivate {
+    if (!_container) [self buildView];
     [self setButton:SFButtonTypeOK enabled:NO];
     if (!_isAdmin) {
         [self refreshClock];
@@ -290,32 +302,60 @@ static NSData *sheng_fp_read_line(int fd) {
 
     __weak ShengFpAuthView *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        int fd = sheng_fp_connect_daemon(30);
+        int fd = sheng_fp_connect_daemon(65);
         if (fd < 0) {
+            os_log_error(sheng_fp_auth_log(), "connect to daemon failed errno=%{public}d", errno);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf cancelAndFinishWithResult:kAuthorizationResultDeny];
             });
             return;
         }
-        atomic_store(&self->_activeFd, fd);
+        ShengFpAuthView *s1 = weakSelf;
+        if (!s1 || atomic_load(&s1->_finished) != 0) { close(fd); return; }
+        atomic_store(&s1->_activeFd, fd);
         if (sheng_fp_write_line(fd, payload) != 0) {
-            int cur = atomic_exchange(&self->_activeFd, -1);
+            os_log_error(sheng_fp_auth_log(), "write to daemon failed errno=%{public}d", errno);
+            int cur = atomic_exchange(&s1->_activeFd, -1);
             if (cur >= 0) close(cur);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf cancelAndFinishWithResult:kAuthorizationResultDeny];
             });
             return;
         }
+        s1 = nil;
 
         NSString *ticket = nil;
-        while (atomic_load(&self->_finished) == 0) {
+        for (;;) {
+            ShengFpAuthView *chk = weakSelf;
+            if (!chk || atomic_load(&chk->_finished) != 0) break;
+            chk = nil;
             NSData *line = sheng_fp_read_line(fd);
-            if (!line) break;
+            if (!line) {
+                os_log_error(sheng_fp_auth_log(), "read from daemon ended errno=%{public}d", errno);
+                break;
+            }
             id obj = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
             if (![obj isKindOfClass:[NSDictionary class]]) break;
             NSDictionary *dict = (NSDictionary *)obj;
             if ([dict[@"activity"] isKindOfClass:[NSNumber class]] && [dict[@"activity"] boolValue]) {
+                if ([dict[@"mismatch"] isKindOfClass:[NSNumber class]]) {
+                    int strike = [dict[@"mismatch"] intValue];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        ShengFpAuthView *ui = weakSelf;
+                        if (ui && atomic_load(&ui->_finished) == 0 && ui->_detailLabel) {
+                            int remaining = 5 - strike;
+                            if (remaining > 0) {
+                                ui->_detailLabel.stringValue = [NSString stringWithFormat:@"指纹未匹配，请抬起手指重试（剩余 %d 次）", remaining];
+                            } else {
+                                ui->_detailLabel.stringValue = @"指纹尝试次数过多，请点击「使用密码」";
+                            }
+                        }
+                    });
+                }
                 continue;
+            }
+            if ([dict[@"error"] isKindOfClass:[NSString class]]) {
+                os_log_error(sheng_fp_auth_log(), "daemon returned error: %{public}@", dict[@"error"]);
             }
             NSString *resultStr = [dict[@"result"] isKindOfClass:[NSString class]] ? dict[@"result"] : nil;
             if (resultStr.length) {
@@ -332,8 +372,14 @@ static NSData *sheng_fp_read_line(int fd) {
             break;
         }
 
-        int cur = atomic_exchange(&self->_activeFd, -1);
-        if (cur >= 0) close(cur);
+        ShengFpAuthView *s2 = weakSelf;
+        if (s2) {
+            int cur = atomic_exchange(&s2->_activeFd, -1);
+            if (cur >= 0) close(cur);
+            s2 = nil;
+        } else {
+            close(fd);
+        }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ShengFpAuthView *strongSelf = weakSelf;
@@ -376,7 +422,7 @@ OSStatus sheng_fp_ui_invoke(void *handle) {
             [view displayView];
             return errAuthorizationSuccess;
         } @catch (NSException *ex) {
-            (void)ex;
+            os_log_error(sheng_fp_auth_log(), "sheng_fp_ui_invoke exception: %{public}@", ex.reason ?: ex.name);
             [view cancelAndFinishWithResult:kAuthorizationResultDeny];
             return errAuthorizationSuccess;
         }

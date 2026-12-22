@@ -611,6 +611,11 @@ jobs:
           fi
           python3 device/drivers/ShengHidInput/test_touch_send.py
           python3 device/drivers/ShengHidInput/test_pen_send.py
+          python3 device/scripts/check-wifi-scan-host.py
+          python3 device/scripts/check-wifi-association.py
+          python3 device/scripts/check-wifi-8021x-host.py
+          python3 device/scripts/check-ath12k-exports.py
+          python3 UniXNU/tests/macos/test_lockscreen_fp.py
           python3 uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/Test/test_memory_map.py
           python3 UniXNU/scripts/porting-record.py check --device device
 

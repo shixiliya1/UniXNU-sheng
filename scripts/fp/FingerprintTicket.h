@@ -38,7 +38,7 @@ static inline int sheng_fp_ticket_nonce_valid(const char *nonce, size_t len) {
 }
 
 static inline int sheng_fp_ticket_mode_valid(const char *mode) {
-    return mode && (strcmp(mode, "unlock") == 0 || strcmp(mode, "admin") == 0);
+    return mode && (strcmp(mode, "unlock") == 0 || strcmp(mode, "lockscreen") == 0 || strcmp(mode, "admin") == 0);
 }
 
 static inline int sheng_fp_ticket_dir_safe(const char *dir, uid_t expected_uid) {

@@ -47,6 +47,7 @@ prefix = r'''
 #include "nw_abi.h"
 #include "WifiScan.h"
 #include "WifiScanPolicy.h"
+#include "WifiEnterprise.h"
 #define SHENG_POWER_POLICY_IMPL 1
 #include "ShengPowerPolicy.h"
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
@@ -59,7 +60,15 @@ static void nw_wifi_buffer_pool_trim_mock() { ++pool_trims; }
 using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
 struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kernel = 0; int32_t req_val = 0; };
-static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
+static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, gExternalJoin, had_bssid, had_key;
+static bool gEnterpriseJoin, gEnterpriseL2Up;
+static uint32_t gAuthLower = 1, gAuthUpper, gPendingAuthUpper, gReqAuthLower = 1, gReqAuthUpper;
+static uint8_t gAssocRsnIe[258], gReqRsnIes[0x290 - 0x8c];
+static uint16_t gAssocRsnIeLen, gReqRsnIesLen;
+static int ent_calls;
+static uint32_t last_ent_akm;
+static int nw_wifi_bss_get_mock(int, nw_bss_info *) { return -ENOENT; }
+#define nw_wifi_bss_get nw_wifi_bss_get_mock
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return mock_now_ms; }
@@ -152,13 +161,24 @@ static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_
     return connect_error;
 }
 #define nw_wifi_connect nw_wifi_connect_mock
+static int nw_wifi_connect_enterprise_mock(const uint8_t *ssid, size_t length, const uint8_t *bssid,
+                                           uint32_t akm_mask, const uint8_t *, size_t) {
+    ++ent_calls; last_ent_akm = akm_mask; seen_ssid_length = length;
+    memcpy(seen_ssid, ssid, length); had_bssid = bssid != nullptr;
+    if (bssid) memcpy(seen_bssid, bssid, 6);
+    if (!connect_error) physical.state = NW_STA_AUTH;
+    return connect_error;
+}
+#define nw_wifi_connect_enterprise nw_wifi_connect_enterprise_mock
 '''
 fixtures = r'''
 static uint8_t wire[656];
 static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
 static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
-    memset(wire, 0, sizeof wire); calls = 0; copy_fault = false; connect_error = 0;
-    gUserJoin = false; gKeyed = false; gPower = true; gLinkSuppressed = false; gJoinPending = false;
+    memset(wire, 0, sizeof wire); calls = 0; ent_calls = 0; last_ent_akm = 0; copy_fault = false; connect_error = 0;
+    gUserJoin = false; gKeyed = false; gExternalJoin = false; gEnterpriseJoin = false; gEnterpriseL2Up = false;
+    gAuthLower = 1; gAuthUpper = 0; gPendingAuthUpper = 0; gReqAuthLower = 1; gReqAuthUpper = 0; gAssocRsnIeLen = 0; gReqRsnIesLen = 0;
+    gPower = true; gLinkSuppressed = false; gJoinPending = false;
     physical = {}; physical.state = NW_STA_IDLE; sent.clear(); disconnects = 0; if_flags = 0;
     disconnect_queued = hold_disconnect = false; sleep_ms = 0;
     // Fixed offsets from the legacy wire contract and 24A446 IO80211 disassembly.
@@ -385,6 +405,18 @@ int main() {
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
+    }
+    // 802.1X Enterprise join via auth_upper=0x20 & key_len=0 must invoke nw_wifi_connect_enterprise,
+    // echo auth_upper verbatim, and switching directly to an open network must clear gEnterpriseJoin.
+    {
+        auto erq = fixture(656, 0, 0);
+        put32(0x08, 1); put32(0x0c, 0x20);
+        assert(associate(erq) == 0 && ent_calls == 1 && calls == 0 && last_ent_akm != 0 && gEnterpriseJoin);
+        uint32_t ent_auth[4] = {}; apple80211req ear = {sizeof ent_auth, reinterpret_cast<user_addr_t>(ent_auth)};
+        assert(auth(ear) == 0 && ent_auth[0] == 1 && ent_auth[1] == 1 && ent_auth[2] == 0x20);
+        auto orq = fixture(656, 0, 0);
+        gEnterpriseJoin = true; gAuthUpper = 0x20;
+        assert(associate(orq) == 0 && calls == 1 && ent_calls == 0 && !gEnterpriseJoin && gAuthUpper == 0);
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }

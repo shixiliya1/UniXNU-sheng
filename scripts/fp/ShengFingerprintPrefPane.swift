@@ -149,7 +149,7 @@ public final class ShengFingerprintPrefPane: NSPreferencePane, NSTableViewDataSo
         lockToggle.action = #selector(toggleScreensaver)
         policyStack.addArrangedSubview(makeToggleRow(
             title: "使用侧边指纹解锁锁屏",
-            caption: "开启后锁屏将展示带指纹引导的解锁界面；关闭即恢复原生壁纸锁屏（首次开机登录仍需输入密码）",
+            caption: "开启后在保留 macOS 原生壁纸与大时钟锁屏的同时，支持轻触侧边电源键指纹直接解锁（首次开机登录仍需输入密码）",
             control: lockToggle
         ))
 

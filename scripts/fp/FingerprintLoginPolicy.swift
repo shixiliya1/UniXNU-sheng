@@ -338,6 +338,31 @@ struct FingerprintLoginPolicy {
         return (Self.factoryStockRule(for: target), .restoredStockDefault)
     }
 
+    private func restoreFromLegacyOrStock(log: ((String) -> Void)?) throws -> PolicyOutcome {
+        switch inspectBackup() {
+        case .valid(let original):
+            try store.write(right: target.right, value: Self.normalizedStockPolicy(original, target: target))
+            removeSafeRegularBackup()
+            return .restoredFromBackup
+        case .missing:
+            let (policy, outcome) = fallbackOrStockPolicy()
+            try store.write(right: target.right, value: policy)
+            log?("\(target.label) backup missing; restored stock \(target.label.lowercased()) policy")
+            return outcome
+        case .corruptRegular(let reason):
+            let (policy, outcome) = fallbackOrStockPolicy()
+            try store.write(right: target.right, value: policy)
+            removeSafeRegularBackup()
+            log?("\(target.label) backup invalid (\(reason)); restored stock \(target.label.lowercased()) policy")
+            return outcome
+        case .unsafe(let reason):
+            let (policy, outcome) = fallbackOrStockPolicy()
+            try store.write(right: target.right, value: policy)
+            log?("\(target.label) backup unsafe (\(reason)); restored stock \(target.label.lowercased()) policy without reading backup")
+            return outcome
+        }
+    }
+
     private func isEnableAction(_ action: LoginPolicyAction) -> Bool {
         switch action {
         case .enable, .enableScreensaver, .enableAdmin: return true
@@ -359,28 +384,20 @@ struct FingerprintLoginPolicy {
                 return .unchanged
             }
 
-            switch inspectBackup() {
-            case .valid(let original):
-                try store.write(right: target.right, value: Self.normalizedStockPolicy(original, target: target))
-                removeSafeRegularBackup()
-                return .restoredFromBackup
-            case .missing:
-                let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: target.right, value: policy)
-                log?("\(target.label) backup missing; restored stock \(target.label.lowercased()) policy")
-                return outcome
-            case .corruptRegular(let reason):
-                let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: target.right, value: policy)
-                removeSafeRegularBackup()
-                log?("\(target.label) backup invalid (\(reason)); restored stock \(target.label.lowercased()) policy")
-                return outcome
-            case .unsafe(let reason):
-                let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: target.right, value: policy)
-                log?("\(target.label) backup unsafe (\(reason)); restored stock \(target.label.lowercased()) policy without reading backup")
-                return outcome
+            return try restoreFromLegacyOrStock(log: log)
+        }
+
+        // Lock Screen (system.login.screensaver) stays 100% stock ["use-login-window-ui"] so
+        // native Wallpaper + Big Clock + inline password pill coexist with libunixnu_lockscreen_fp.dylib.
+        if target == .screensaver {
+            if ours {
+                return try restoreFromLegacyOrStock(log: log)
             }
+            guard Self.isStockPolicy(current, target: .screensaver) else {
+                throw LoginPolicyError.message("Custom \(target.label.lowercased()) policy retained; no automatic change")
+            }
+            removeSafeRegularBackup()
+            return .unchanged
         }
 
         if ours {

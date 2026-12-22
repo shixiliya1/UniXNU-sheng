@@ -646,8 +646,8 @@ bool ShengEthernet::start(IOService *provider)
     } else {
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
-    // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
-    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
+    // The daemons whose profiles allow the original Wi-Fi/P2P/802.1X user clients and that open this one.
+    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,eapolclient,WiFiAgent");
     interface->registerService();
     return true;
 }
@@ -728,6 +728,13 @@ extern "C" void sheng_ethernet_wifi_speed(uint64_t bps)
 {
     ShengEthernet *controller = gController;
     if (controller) controller->updateSpeed(bps);
+}
+extern "C" void sheng_ethernet_wifi_notify_auth_ready(void)
+{
+    ShengEthernet *controller = gController;
+    if (!controller) return;
+    controller->messageClients(kIOMessageServicePropertyChange);
+    if (controller->interface) controller->interface->messageClients(kIOMessageServicePropertyChange);
 }
 // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
 extern "C" ifnet_t sheng_ethernet_ifnet(void)

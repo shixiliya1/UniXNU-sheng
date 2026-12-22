@@ -82,6 +82,13 @@ static void test_tickets(void) {
     write_ticket_file(path, "mode=admin\nowner=501\nexpires_mono_ms=20000\n", 0600);
     assert(sheng_fp_ticket_consume_at(dir, uid, good_nonce, 32, "admin", 501, 20000) == 1);
 
+    /* 2b. Valid lockscreen ticket consumed once; admin/unlock mismatch rejected. */
+    write_ticket_file(path, "mode=lockscreen\nowner=501\nexpires_mono_ms=20000\n", 0600);
+    assert(sheng_fp_ticket_consume_at(dir, uid, good_nonce, 32, "admin", 501, 15000) == 0);
+    write_ticket_file(path, "mode=lockscreen\nowner=501\nexpires_mono_ms=20000\n", 0600);
+    assert(sheng_fp_ticket_consume_at(dir, uid, good_nonce, 32, "lockscreen", 501, 15000) == 1);
+    assert(lstat(path, &st) != 0);
+
     /* 3. Owner mismatch, expired TTL, absurd future TTL, extra trailing garbage all rejected. */
     write_ticket_file(path, "mode=admin\nowner=502\nexpires_mono_ms=20000\n", 0600);
     assert(sheng_fp_ticket_consume_at(dir, uid, good_nonce, 32, "admin", 501, 15000) == 0);

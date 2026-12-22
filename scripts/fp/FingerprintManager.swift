@@ -175,15 +175,16 @@ func handleAuthIdentify(mode: String) throws -> Never {
     signal(SIGTERM, handleTerminateSignal)
     signal(SIGINT, handleTerminateSignal)
 
-    guard mode == "unlock" || mode == "admin" else { fail("Invalid auth mode") }
+    guard mode == "unlock" || mode == "lockscreen" || mode == "admin" else { fail("Invalid auth mode") }
     let ownerUID = try readOwnerUID()
 
     var consoleSt = stat()
     guard stat("/dev/console", &consoleSt) == 0, consoleSt.st_uid == ownerUID else {
         fail("Console owner mismatch")
     }
-    let enabledFile = (mode == "unlock") ? "screensaver_enabled" : "admin_enabled"
-    let disabledFile = (mode == "unlock") ? "lockscreen_disabled" : "admin_disabled"
+    let isLockMode = (mode == "unlock" || mode == "lockscreen")
+    let enabledFile = isLockMode ? "screensaver_enabled" : "admin_enabled"
+    let disabledFile = isLockMode ? "lockscreen_disabled" : "admin_disabled"
     guard policyMarkerActive(enabledFile: enabledFile, disabledFile: disabledFile) else {
         fail("Fingerprint policy disabled")
     }
@@ -201,15 +202,33 @@ func handleAuthIdentify(mode: String) throws -> Never {
     try secureRegular(cliPath)
     let proc = Process(), pipe = Pipe()
     proc.executableURL = URL(fileURLWithPath: cliPath)
-    proc.arguments = ["identify", "25000"]
+    proc.arguments = ["identify-session", "5", "60000"]
     proc.standardOutput = pipe
     proc.standardError = pipe
     try proc.run()
     gActiveChildPid = proc.processIdentifier
-    _ = pipe.fileHandleForReading.readDataToEndOfFile()
+    var pending = ""
+    while true {
+        let data = pipe.fileHandleForReading.availableData
+        if data.isEmpty { break }
+        pending += String(decoding: data, as: UTF8.self)
+        while let end = pending.firstIndex(of: "\n") {
+            let line = String(pending[..<end])
+            pending = String(pending[pending.index(after: end)...])
+            if line.hasPrefix("event=mismatch ") {
+                FileHandle.standardError.write(Data((line + "\n").utf8))
+            }
+        }
+    }
     proc.waitUntilExit()
     gActiveChildPid = 0
 
+    if proc.terminationStatus == 2 {
+        fail("timeout")
+    }
+    if proc.terminationStatus == 3 {
+        fail("lockout")
+    }
     guard proc.terminationStatus == 0 else {
         fail("指纹未匹配或已超时")
     }

@@ -25,7 +25,7 @@ static void caps_allow_named_scans(void)
     CHECK(caps[5] & 0x40);
     CHECK(!has_bit(caps, 0));
     CHECK((caps[0] & 0x02) && (caps[1] & 0x20) && (caps[6] & 0x03) == 0x03 && (caps[9] & 0x18) == 0x18);
-    static const unsigned expected[] = {1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 46, 48, 49, 75, 76};
+    static const unsigned expected[] = {1, 2, 3, 6, 9, 10, 12, 13, 14, 15, 17, 19, 22, 46, 48, 49, 75, 76};
     unsigned set = 0;
     for (unsigned b = 0; b < SHENG_WIFI_CAPS_BYTES * 8; ++b) set += (unsigned)has_bit(caps, b);
     for (unsigned i = 0; i < sizeof expected / sizeof expected[0]; ++i) CHECK(has_bit(caps, expected[i]));

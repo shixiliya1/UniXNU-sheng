@@ -73,4 +73,14 @@ precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["stat
 precondition(fpValidateRequest(peerUID: 65534, securityAgentUID: saUID, args: ["status", "--request", req]) == nil)
 precondition(fpValidateRequest(peerUID: 200, securityAgentUID: saUID, args: ["status", "--request", req]) == nil)
 
-print("PASS real socket IPC + UID-92 role isolation: activity renewal, silence timeout, strict user/_securityagent separation")
+// Verified loginwindow (UID 0 + isLoginWindow) permitted ONLY lockscreen auth-identify and auth-cancel
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: true) == .loginWindow)
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-cancel", "--request", req], isLoginWindow: true) == .loginWindow)
+// Unverified UID 0 or wrong mode/action must be rejected
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: false) == nil)
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "admin"], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "unlock"], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["enroll", "--request", req], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: saUID, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"]) == nil)
+
+print("PASS real socket IPC + UID-92/loginwindow role isolation: activity renewal, silence timeout, strict user/_securityagent/loginwindow separation")

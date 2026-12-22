@@ -778,6 +778,76 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
     return 1;
 }
 
+/* Continuous lockscreen/admin verification session:
+ * - Waits 120 ms if finger is already resting on the side power button from wake.
+ * - Ignores glancing/transient capture errors (cap == 2) without consuming mismatch strikes.
+ * - Streams "event=mismatch count=<k> remaining=<r>" for genuine full-contact mismatches (1..max_mismatches).
+ * - Exit codes: 0=match, 1=io error, 2=idle timeout, 3=lockout (max_mismatches reached). */
+static int cmd_identify_session(int fd, unsigned max_mismatches, unsigned idle_timeout_ms, const char *db_path)
+{
+    if (max_mismatches == 0 || max_mismatches > 10u) max_mismatches = 5u;
+    if (idle_timeout_ms < 1000u) idle_timeout_ms = 60000u;
+    if (ensure_bio_ready(fd, db_path) != 0) return 1;
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_GET_INDICES, 16u, buf, sizeof(buf), &st) != 0 || st != 0) {
+        fprintf(stderr, "get_indices failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+        return 1;
+    }
+    if (sheng_fp_get_le32(buf + 0x10) == 0u) {
+        fprintf(stderr, "No enrolled fingerprints.\n");
+        return 1;
+    }
+    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
+        fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+        return 1;
+    }
+    ShengFpCtlStatus st0;
+    if (fp_get_status(fd, &st0) == 0 && st0.irq_level != 0) {
+        /* Finger already resting from power-button wake: allow pad contact to settle. */
+        usleep(120000);
+    }
+    unsigned mismatches = 0;
+    while (mismatches < max_mismatches) {
+        int cap = wait_finger_down_and_capture(fd, idle_timeout_ms, 1);
+        if (cap == 1) return 2; /* idle timeout */
+        if (cap == 2) {
+            /* Glancing wake tap or transient sensor read error: do NOT count as a mismatch strike. */
+            (void)wait_finger_up(fd, 5000u);
+            usleep(80000);
+            continue;
+        }
+        if (cap < 0) return 1;
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0) {
+            fprintf(stderr, "identify io error\n");
+            return 1;
+        }
+        uint32_t matched = sheng_fp_get_le32(buf + 0x30);
+        uint32_t fid = sheng_fp_get_le32(buf + 0x38);
+        if (st == 0 && matched == 1) {
+            printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
+            fflush(stdout);
+            int32_t ust = -1;
+            if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
+                ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
+                (void)save_encrypted_db(fd, db_path);
+            }
+            return 0;
+        }
+        ++mismatches;
+        printf("event=mismatch count=%u remaining=%u\n", mismatches, max_mismatches - mismatches);
+        fflush(stdout);
+        if (mismatches >= max_mismatches) return 3; /* lockout */
+        (void)wait_finger_up(fd, 10000u);
+        usleep(80000);
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
+            fprintf(stderr, "re-arm begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+            return 1;
+        }
+    }
+    return 3;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -795,6 +865,7 @@ static void usage(const char *argv0)
             "  enroll [db_path]\n"
             "  db-save [db_path] (export existing TA state without bio_init)\n"
             "  identify [timeout_ms] [db_path]\n"
+            "  identify-session [max_mismatches] [idle_timeout_ms] [db_path]\n"
             "  list [db_path]\n"
             "  delete <fid> [db_path]\n"
             "  raw <target_hex> <cmd_dec> <size_dec> [off_hex:val_hex ...]\n",
@@ -870,6 +941,11 @@ int main(int argc, char **argv)
         unsigned timeout_ms = (argc >= 3) ? (unsigned)strtoul(argv[2], NULL, 0) : 15000u;
         const char *db_path = (argc >= 4) ? argv[3] : DEFAULT_DB_PATH;
         exit_code = cmd_identify(fd, timeout_ms, db_path);
+    } else if (strcmp(cmd, "identify-session") == 0) {
+        unsigned max_mismatches = (argc >= 3) ? (unsigned)strtoul(argv[2], NULL, 0) : 5u;
+        unsigned idle_timeout_ms = (argc >= 4) ? (unsigned)strtoul(argv[3], NULL, 0) : 60000u;
+        const char *db_path = (argc >= 5) ? argv[4] : DEFAULT_DB_PATH;
+        exit_code = cmd_identify_session(fd, max_mismatches, idle_timeout_ms, db_path);
     } else if (strcmp(cmd, "list") == 0) {
         const char *db_path = (argc >= 3) ? argv[2] : DEFAULT_DB_PATH;
         exit_code = cmd_list(fd, db_path);

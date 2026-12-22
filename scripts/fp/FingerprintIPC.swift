@@ -12,6 +12,35 @@ struct FPIPCError: Error, LocalizedError {
 enum FPIPCClientRole: Equatable {
     case localUser(uid_t)
     case securityAgent
+    case loginWindow
+}
+
+private let fpLoginWindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+private let fpCsOpsStatus: UInt32 = 0
+private let fpCsValid: UInt32 = 0x00000001
+private let fpCsPlatformBinary: UInt32 = 0x04000000
+
+@_silgen_name("csops")
+private func fpCsops(_ pid: pid_t, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: size_t) -> Int32
+
+@_silgen_name("proc_pidpath")
+private func fpProcPidpath(_ pid: pid_t, _ buffer: UnsafeMutableRawPointer?, _ buffersize: UInt32) -> Int32
+
+func fpIsVerifiedLoginWindow(pid: pid_t) -> Bool {
+    guard pid > 0 else { return false }
+    var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let len = pathBuf.withUnsafeMutableBytes { raw in
+        fpProcPidpath(pid, raw.baseAddress, UInt32(raw.count))
+    }
+    guard len > 0 else { return false }
+    let path = String(cString: pathBuf)
+    guard path == fpLoginWindowPath else { return false }
+    var flags: UInt32 = 0
+    let rc = withUnsafeMutablePointer(to: &flags) {
+        fpCsops(pid, fpCsOpsStatus, UnsafeMutableRawPointer($0), MemoryLayout<UInt32>.size)
+    }
+    guard rc == 0 else { return false }
+    return (flags & (fpCsValid | fpCsPlatformBinary)) == (fpCsValid | fpCsPlatformBinary)
 }
 
 let fpUserActions: Set<String> = [
@@ -31,13 +60,22 @@ func fpResolveSecurityAgentUID() -> uid_t {
     return 92
 }
 
-func fpValidateRequest(peerUID: uid_t, securityAgentUID: uid_t, args: [String]) -> FPIPCClientRole? {
+func fpValidateRequest(peerUID: uid_t, securityAgentUID: uid_t, args: [String], isLoginWindow: Bool = false) -> FPIPCClientRole? {
     guard args.count >= 3, args.count <= 7 else { return nil }
     guard args[1] == "--request", UUID(uuidString: args[2]) != nil else { return nil }
     guard args.dropFirst(3).allSatisfy({ $0.utf8.count <= 320 }) else { return nil }
     guard !args.contains("--uid"), !args.contains("--auth-client") else { return nil }
 
     let action = args[0]
+    if peerUID == 0 && isLoginWindow {
+        guard fpAuthActions.contains(action) else { return nil }
+        if action == "auth-identify" {
+            guard args.count == 5, args[3] == "--mode", args[4] == "lockscreen" else { return nil }
+        } else {
+            guard args.count == 3 else { return nil }
+        }
+        return .loginWindow
+    }
     if peerUID == securityAgentUID {
         guard fpAuthActions.contains(action) else { return nil }
         if action == "auth-identify" {
@@ -153,6 +191,18 @@ final class ActiveAuthRegistry {
         _ = kill(pid, SIGTERM)
         return true
     }
+
+    func cancelAll() {
+        lock.lock()
+        let all = Array(pids.values)
+        pids.removeAll()
+        lock.unlock()
+        guard !all.isEmpty else { return }
+        for pid in all where pid > 0 {
+            _ = kill(pid, SIGTERM)
+        }
+        usleep(50000)
+    }
 }
 
 func fpServe() throws -> Never {
@@ -188,35 +238,48 @@ func fpServe() throws -> Never {
                 guard getpeereid(client, &uid, &gid) == 0 else {
                     throw FPIPCError(message: "Peer credential check failed")
                 }
+                var isLoginWin = false
+                if uid == 0 {
+                    var peerPid: pid_t = 0
+                    var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+                    if getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &pidLen) == 0 {
+                        isLoginWin = fpIsVerifiedLoginWindow(pid: peerPid)
+                    }
+                }
                 guard let args = try JSONSerialization.jsonObject(with: fpRead(client)) as? [String],
-                      let role = fpValidateRequest(peerUID: uid, securityAgentUID: securityAgentUID, args: args) else {
+                      let role = fpValidateRequest(peerUID: uid, securityAgentUID: securityAgentUID, args: args, isLoginWindow: isLoginWin) else {
                     throw FPIPCError(message: "Invalid or unauthorized request")
                 }
 
-                if role == .securityAgent && args[0] == "auth-cancel" {
+                let isAuthRole = (role == .securityAgent || role == .loginWindow)
+                if isAuthRole && args[0] == "auth-cancel" {
                     let cancelled = activeAuth.cancel(request: args[2])
                     let body = try String(decoding: JSONSerialization.data(withJSONObject: ["cancelled": cancelled]), as: UTF8.self)
                     try fpWrite(client, JSONSerialization.data(withJSONObject: ["result": body]))
                     return
                 }
 
-                let proc = Process(), pipe = Pipe()
+                if isAuthRole && args[0] == "auth-identify" {
+                    activeAuth.cancelAll()
+                }
+
+                let proc = Process(), outPipe = Pipe(), errPipe = Pipe()
                 proc.executableURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-manager")
                 switch role {
                 case .localUser(let userUID):
                     proc.arguments = args + ["--uid", String(userUID)]
-                case .securityAgent:
+                case .securityAgent, .loginWindow:
                     proc.arguments = args + ["--auth-client"]
                 }
-                proc.standardOutput = pipe
-                proc.standardError = pipe
+                proc.standardOutput = outPipe
+                proc.standardError = isAuthRole ? errPipe : outPipe
                 try proc.run()
 
-                if role == .securityAgent {
+                if isAuthRole {
                     activeAuth.register(request: args[2], pid: proc.processIdentifier)
                 }
                 defer {
-                    if role == .securityAgent {
+                    if isAuthRole {
                         activeAuth.unregister(request: args[2])
                     }
                 }
@@ -229,23 +292,74 @@ func fpServe() throws -> Never {
                     return nil
                 }()
                 var lastBeat = ProcessInfo.processInfo.systemUptime
+                let errLock = NSLock()
+                let writeLock = NSLock()
+                var errLines = [String]()
+                if isAuthRole {
+                    let errHandle = errPipe.fileHandleForReading
+                    errHandle.readabilityHandler = { h in
+                        let chunk = h.availableData
+                        if chunk.isEmpty { return }
+                        let text = String(decoding: chunk, as: UTF8.self)
+                        for line in text.split(separator: "\n") {
+                            let s = String(line)
+                            if let r = s.range(of: "event=mismatch count="),
+                               let cnt = Int(s[r.upperBound...].prefix(while: { $0.isNumber })),
+                               let msg = try? JSONSerialization.data(withJSONObject: ["activity": true, "mismatch": cnt]) {
+                                writeLock.lock()
+                                try? fpWrite(client, msg)
+                                writeLock.unlock()
+                            } else if !s.isEmpty {
+                                errLock.lock()
+                                errLines.append(s)
+                                if errLines.count > 16 { errLines.removeFirst() }
+                                errLock.unlock()
+                            }
+                        }
+                    }
+                }
                 while proc.isRunning {
                     if let progressURL = progressURL,
                        let data = try? Data(contentsOf: progressURL), data != previous,
                        let state = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                        state["request"] as? String == args[2] {
-                        try fpWrite(client, JSONSerialization.data(withJSONObject: ["activity": true]))
+                        if let msg = try? JSONSerialization.data(withJSONObject: ["activity": true]) {
+                            writeLock.lock()
+                            try fpWrite(client, msg)
+                            writeLock.unlock()
+                        }
                         previous = data
-                    } else if role == .securityAgent && ProcessInfo.processInfo.systemUptime - lastBeat >= 1.0 {
-                        try fpWrite(client, JSONSerialization.data(withJSONObject: ["activity": true]))
+                    } else if isAuthRole && ProcessInfo.processInfo.systemUptime - lastBeat >= 1.0 {
+                        if let msg = try? JSONSerialization.data(withJSONObject: ["activity": true]) {
+                            writeLock.lock()
+                            try fpWrite(client, msg)
+                            writeLock.unlock()
+                        }
                         lastBeat = ProcessInfo.processInfo.systemUptime
                     }
                     Thread.sleep(forTimeInterval: 0.1)
                 }
-                let output = pipe.fileHandleForReading.readDataToEndOfFile()
+                if isAuthRole {
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                }
+                let output = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
-                let text = String(decoding: output, as: UTF8.self)
-                try fpWrite(client, JSONSerialization.data(withJSONObject: [proc.terminationStatus == 0 ? "result" : "error": text]))
+                let text: String
+                if proc.terminationStatus == 0 {
+                    text = String(decoding: output, as: UTF8.self)
+                } else if isAuthRole {
+                    errLock.lock()
+                    let errJoined = errLines.joined(separator: "\n")
+                    errLock.unlock()
+                    text = errJoined.isEmpty ? String(decoding: output, as: UTF8.self) : errJoined
+                } else {
+                    text = String(decoding: output, as: UTF8.self)
+                }
+                if let msg = try? JSONSerialization.data(withJSONObject: [proc.terminationStatus == 0 ? "result" : "error": text]) {
+                    writeLock.lock()
+                    try fpWrite(client, msg)
+                    writeLock.unlock()
+                }
             } catch {
                 try? fpWrite(client, JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
             }

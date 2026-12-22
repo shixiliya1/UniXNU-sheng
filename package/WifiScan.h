@@ -17,7 +17,9 @@
 // TKIP, AES, AES-CCM, power management, short slot and preamble, WPA1, WPA2, WME, short guard interval at 20 MHz, scans that name
 // networks, the end of a scan reported by the scan-done event, 802.11w MFP and WPA3-SAE (WEP bit 0 stays off).
 #define SHENG_WIFI_CAP_TKIP 1u
+#define SHENG_WIFI_CAP_TKIPMIC 12u
 #define SHENG_WIFI_CAP_WPA1 13u
+#define SHENG_WIFI_CAP_WPA 15u
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u
 #define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u
 #define SHENG_WIFI_CAP_MFP_CAPABLE 48u
@@ -28,7 +30,7 @@
 static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])
 {
     static const uint8_t has[] = {
-        SHENG_WIFI_CAP_TKIP, 2, 3, 6, 9, 10, SHENG_WIFI_CAP_WPA1, 14, 17, 19,
+        SHENG_WIFI_CAP_TKIP, 2, 3, 6, 9, 10, SHENG_WIFI_CAP_TKIPMIC, SHENG_WIFI_CAP_WPA1, 14, SHENG_WIFI_CAP_WPA, 17, 19,
         SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT,
         SHENG_WIFI_CAP_MFP_CAPABLE, SHENG_WIFI_CAP_MFP_REQUIRED,
         SHENG_WIFI_CAP_SAE, SHENG_WIFI_CAP_SAE_SHA256,
