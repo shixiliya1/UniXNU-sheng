@@ -77,6 +77,13 @@ static inline int sheng_sleep_swallow(int *pending, int pressed)
     return 0;
 }
 
+// Power press while awake with the display dark (display-off or sleep transition, lid open):
+// wake the display via IOPMrootDomain::requestUserActive and swallow the press + release instead of holding 420 ms to sleep.
+static inline int sheng_sleep_power_should_wake_display(int swallow, int pressed_now, int pressed_last, int panel_dark, int lid_closed)
+{
+    return !swallow && pressed_now && !pressed_last && panel_dark && !lid_closed;
+}
+
 // For the wake log line: a source the board accepted, else the wake-after timer, a storm (a line kept firing and nothing was left to
 // wake the system), or nothing (a sleep that did not wait).
 static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source)

@@ -23,6 +23,12 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" bool sheng_backlight_is_dark(void) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+#endif
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -210,6 +216,19 @@ void buttonsThread(void *, wait_result_t) {
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool panelDark = (&sheng_backlight_is_dark && sheng_backlight_is_dark()) ||
+                               (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ||
+                               (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0);
+        const bool lidClosed = &native_keyboard_lid_closed &&
+                               __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0;
+        if (sheng_sleep_power_should_wake_display(swallow, (mask & kReportPower) != 0, (last & kReportPower) != 0,
+                                                  panelDark ? 1 : 0, lidClosed ? 1 : 0)) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+            swallow = 1;
+            __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+            mask &= ~kReportPower;
+            powerHoldUntil = 0;
+        }
         const uint64_t nowAbs = mach_absolute_time();
         if (!swallow) {
             if ((mask & kReportPower) && !(last & kReportPower)) {

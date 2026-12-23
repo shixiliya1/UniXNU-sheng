@@ -850,6 +850,13 @@ extern "C" void sheng_backlight_policy_refresh(void) {
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
 }
 
+// Whether the panel is currently blanked (lid closed, system sleeping, or display off).
+extern "C" bool sheng_backlight_is_dark(void) {
+    return lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                              __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
+                              __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0);
+}
+
 // The keyboard cover's lid (KeyboardProbe.cpp publishLid, macOS): closed, the panel goes dark; open, it shows the level asked for again.
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
 extern "C" void sheng_backlight_lid(bool closed) {

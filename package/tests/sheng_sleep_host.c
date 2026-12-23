@@ -147,6 +147,16 @@ static void lid_status_cleared_open_or_closed(void)
     CHECK(sheng_sleep_clear_lid_status(0));
 }
 
+static void power_wakes_display_when_dark(void)
+{
+    CHECK(sheng_sleep_power_should_wake_display(0, 1, 0, 1, 0) == 1);   // dark + lid open + fresh press -> wake display
+    CHECK(sheng_sleep_power_should_wake_display(0, 1, 0, 0, 0) == 0);   // screen lit -> normal 420 ms sleep press
+    CHECK(sheng_sleep_power_should_wake_display(0, 1, 0, 1, 1) == 0);   // lid closed -> keep internal panel dark
+    CHECK(sheng_sleep_power_should_wake_display(0, 1, 1, 1, 0) == 0);   // already held -> do not cancel active sleep hold
+    CHECK(sheng_sleep_power_should_wake_display(1, 1, 0, 1, 0) == 0);   // already swallowed
+    CHECK(sheng_sleep_power_should_wake_display(0, 0, 0, 1, 0) == 0);   // released
+}
+
 int main(void)
 {
     tlmm_keep_only_lid();
@@ -166,6 +176,7 @@ int main(void)
     released_before_first_look();
     woke_by_names();
     lid_status_cleared_open_or_closed();
+    power_wakes_display_when_dark();
     printf("%u checks\n", checks);
     return 0;
 }
