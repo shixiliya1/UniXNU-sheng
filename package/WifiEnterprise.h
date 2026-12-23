@@ -169,9 +169,7 @@ static inline int sheng_wifi_parse_cipher_key(const uint8_t *buf, size_t len,
   const uint32_t cipher  = sheng_ent_u32_le(buf + 0x08);
   if (version != 1u) return -1;
   if (cipher == 0u) return 0;
-  if (cipher == 6u) {
-    if (key_len != 32u || len < 0x10u + 32u) return -1;
-  } else if (cipher == 9u) {
+  if (cipher == 6u || cipher == 9u) {
     if (key_len < 32u || key_len > 64u || len < 0x10u + key_len) return -1;
   } else {
     return -1;

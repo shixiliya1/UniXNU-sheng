@@ -50,8 +50,67 @@ let fpUserActions: Set<String> = [
 ]
 
 let fpAuthActions: Set<String> = [
-    "auth-identify", "auth-cancel",
+    "auth-identify", "auth-cancel", "auth-consume",
 ]
+
+func fpIsTicketNonce(_ s: String) -> Bool {
+    return s.utf8.count == 32 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+}
+
+func fpConsumeLockscreenTicket(nonce: String,
+                               expectedOwner: uid_t,
+                               ticketDir: String = "/var/run/sheng-fp-tickets",
+                               expectedDirUID: uid_t = 0) -> Bool {
+    guard fpIsTicketNonce(nonce), expectedOwner >= 500, expectedOwner < 65534 else { return false }
+    var ts = timespec()
+    guard clock_gettime(CLOCK_MONOTONIC, &ts) == 0 else { return false }
+    let nowMs = UInt64(ts.tv_sec) &* 1000 &+ UInt64(ts.tv_nsec) / 1_000_000
+    guard nowMs > 0 else { return false }
+
+    var dirSt = stat()
+    guard lstat(ticketDir, &dirSt) == 0,
+          (dirSt.st_mode & S_IFMT) == S_IFDIR,
+          dirSt.st_uid == expectedDirUID,
+          (dirSt.st_mode & 0o077) == 0 else {
+        return false
+    }
+    let path = "\(ticketDir)/\(nonce).ticket"
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { return false }
+    var st = stat()
+    let validMeta = (fstat(fd, &st) == 0 &&
+                     (st.st_mode & S_IFMT) == S_IFREG &&
+                     st.st_uid == expectedDirUID &&
+                     (st.st_mode & 0o077) == 0 &&
+                     st.st_nlink == 1 &&
+                     st.st_size > 0 && st.st_size <= 128)
+    var buf = [UInt8](repeating: 0, count: 128)
+    let readLen: Int
+    if validMeta {
+        readLen = buf.withUnsafeMutableBytes { raw in
+            Darwin.read(fd, raw.baseAddress, 128)
+        }
+    } else {
+        readLen = 0
+    }
+    close(fd)
+    if validMeta {
+        _ = unlink(path)
+    }
+    guard validMeta, readLen > 0, readLen <= 128 else { return false }
+    guard let text = String(bytes: buf.prefix(readLen), encoding: .utf8),
+          text.hasSuffix("\n") else { return false }
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    guard lines.count == 4, lines[3].isEmpty else { return false }
+    guard lines[0] == "mode=lockscreen" else { return false }
+    guard lines[1] == "owner=\(expectedOwner)" else { return false }
+    guard lines[2].hasPrefix("expires_mono_ms="),
+          let exp = UInt64(lines[2].dropFirst("expires_mono_ms=".count)),
+          exp > 0, nowMs <= exp, exp - nowMs <= 16000 else {
+        return false
+    }
+    return true
+}
 
 func fpResolveSecurityAgentUID() -> uid_t {
     if let pw = getpwnam("_securityagent") {
@@ -67,17 +126,19 @@ func fpValidateRequest(peerUID: uid_t, securityAgentUID: uid_t, args: [String], 
     guard !args.contains("--uid"), !args.contains("--auth-client") else { return nil }
 
     let action = args[0]
-    if peerUID == 0 && isLoginWindow {
+    if (peerUID == 0 || (peerUID >= 500 && peerUID < 65534)) && isLoginWindow {
         guard fpAuthActions.contains(action) else { return nil }
         if action == "auth-identify" {
             guard args.count == 5, args[3] == "--mode", args[4] == "lockscreen" else { return nil }
+        } else if action == "auth-consume" {
+            guard args.count == 5, args[3] == "--ticket", fpIsTicketNonce(args[4]) else { return nil }
         } else {
             guard args.count == 3 else { return nil }
         }
         return .loginWindow
     }
     if peerUID == securityAgentUID {
-        guard fpAuthActions.contains(action) else { return nil }
+        guard action == "auth-identify" || action == "auth-cancel" else { return nil }
         if action == "auth-identify" {
             guard args.count == 5, args[3] == "--mode",
                   args[4] == "unlock" || args[4] == "admin" else { return nil }
@@ -239,11 +300,15 @@ func fpServe() throws -> Never {
                     throw FPIPCError(message: "Peer credential check failed")
                 }
                 var isLoginWin = false
-                if uid == 0 {
+                if uid == 0 || (uid >= 500 && uid < 65534) {
                     var peerPid: pid_t = 0
                     var pidLen = socklen_t(MemoryLayout<pid_t>.size)
                     if getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &pidLen) == 0 {
                         isLoginWin = fpIsVerifiedLoginWindow(pid: peerPid)
+                    }
+                    if isLoginWin && uid != 0 {
+                        var cst = stat()
+                        isLoginWin = (stat("/dev/console", &cst) == 0 && cst.st_uid == uid)
                     }
                 }
                 guard let args = try JSONSerialization.jsonObject(with: fpRead(client)) as? [String],
@@ -252,6 +317,18 @@ func fpServe() throws -> Never {
                 }
 
                 let isAuthRole = (role == .securityAgent || role == .loginWindow)
+                if role == .loginWindow && args[0] == "auth-consume" {
+                    var cst = stat()
+                    guard stat("/dev/console", &cst) == 0,
+                          cst.st_uid >= 500, cst.st_uid < 65534,
+                          (uid == 0 || cst.st_uid == uid),
+                          fpConsumeLockscreenTicket(nonce: args[4], expectedOwner: cst.st_uid) else {
+                        throw FPIPCError(message: "Invalid or expired lockscreen ticket")
+                    }
+                    let body = try String(decoding: JSONSerialization.data(withJSONObject: ["consumed": true]), as: UTF8.self)
+                    try fpWrite(client, JSONSerialization.data(withJSONObject: ["result": body]))
+                    return
+                }
                 if isAuthRole && args[0] == "auth-cancel" {
                     let cancelled = activeAuth.cancel(request: args[2])
                     let body = try String(decoding: JSONSerialization.data(withJSONObject: ["cancelled": cancelled]), as: UTF8.self)

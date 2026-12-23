@@ -73,14 +73,64 @@ precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["stat
 precondition(fpValidateRequest(peerUID: 65534, securityAgentUID: saUID, args: ["status", "--request", req]) == nil)
 precondition(fpValidateRequest(peerUID: 200, securityAgentUID: saUID, args: ["status", "--request", req]) == nil)
 
-// Verified loginwindow (UID 0 + isLoginWindow) permitted ONLY lockscreen auth-identify and auth-cancel
+// Verified loginwindow (UID 0 or active console UID 501 + isLoginWindow) permitted ONLY lockscreen auth-identify, auth-cancel, and auth-consume
+let validNonce = "0123456789abcdef0123456789abcdef"
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: true) == .loginWindow)
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-cancel", "--request", req], isLoginWindow: true) == .loginWindow)
-// Unverified UID 0 or wrong mode/action must be rejected
+precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", validNonce], isLoginWindow: true) == .loginWindow)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: true) == .loginWindow)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-cancel", "--request", req], isLoginWindow: true) == .loginWindow)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", validNonce], isLoginWindow: true) == .loginWindow)
+// Unverified UID 0/501 or wrong mode/action/ticket must be rejected
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: false) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"], isLoginWindow: false) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-cancel", "--request", req], isLoginWindow: false) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", validNonce], isLoginWindow: false) == nil)
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "admin"], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "admin"], isLoginWindow: true) == nil)
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "unlock"], isLoginWindow: true) == nil)
 precondition(fpValidateRequest(peerUID: 0, securityAgentUID: saUID, args: ["enroll", "--request", req], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["enroll", "--request", req], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["status", "--request", req], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", "short"], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", "0123456789ABCDEF0123456789ABCDEF"], isLoginWindow: true) == nil)
+precondition(fpValidateRequest(peerUID: 501, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", "../56789abcdef0123456789abcdef"], isLoginWindow: true) == nil)
 precondition(fpValidateRequest(peerUID: saUID, securityAgentUID: saUID, args: ["auth-identify", "--request", req, "--mode", "lockscreen"]) == nil)
+precondition(fpValidateRequest(peerUID: saUID, securityAgentUID: saUID, args: ["auth-consume", "--request", req, "--ticket", validNonce]) == nil)
 
-print("PASS real socket IPC + UID-92/loginwindow role isolation: activity renewal, silence timeout, strict user/_securityagent/loginwindow separation")
+// 3. Root-side atomic lockscreen ticket consumer
+let ticketDir = NSTemporaryDirectory() + "unixnu-fp-ticket-test-\(UUID().uuidString)"
+precondition(mkdir(ticketDir, 0o700) == 0)
+precondition(chmod(ticketDir, 0o700) == 0)
+let myUID = geteuid()
+func testMonoMs() -> UInt64 {
+    var ts = timespec()
+    precondition(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    return UInt64(ts.tv_sec) &* 1000 &+ UInt64(ts.tv_nsec) / 1_000_000
+}
+func writeTestTicket(_ nonce: String, mode: String, owner: uid_t, expMs: UInt64) {
+    let p = "\(ticketDir)/\(nonce).ticket"
+    let body = "mode=\(mode)\nowner=\(owner)\nexpires_mono_ms=\(expMs)\n"
+    let fd = open(p, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    precondition(fd >= 0)
+    let data = Data(body.utf8)
+    _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) }
+    precondition(fchmod(fd, 0o600) == 0)
+    close(fd)
+}
+// Valid ticket consumed once, second consume fails
+writeTestTicket(validNonce, mode: "lockscreen", owner: 501, expMs: testMonoMs() + 8000)
+precondition(fpConsumeLockscreenTicket(nonce: validNonce, expectedOwner: 501, ticketDir: ticketDir, expectedDirUID: myUID))
+precondition(!fpConsumeLockscreenTicket(nonce: validNonce, expectedOwner: 501, ticketDir: ticketDir, expectedDirUID: myUID))
+// Wrong owner fails and consumes
+writeTestTicket(validNonce, mode: "lockscreen", owner: 502, expMs: testMonoMs() + 8000)
+precondition(!fpConsumeLockscreenTicket(nonce: validNonce, expectedOwner: 501, ticketDir: ticketDir, expectedDirUID: myUID))
+// Wrong mode fails
+writeTestTicket(validNonce, mode: "admin", owner: 501, expMs: testMonoMs() + 8000)
+precondition(!fpConsumeLockscreenTicket(nonce: validNonce, expectedOwner: 501, ticketDir: ticketDir, expectedDirUID: myUID))
+// Expired fails
+writeTestTicket(validNonce, mode: "lockscreen", owner: 501, expMs: testMonoMs() > 100 ? testMonoMs() - 100 : 1)
+precondition(!fpConsumeLockscreenTicket(nonce: validNonce, expectedOwner: 501, ticketDir: ticketDir, expectedDirUID: myUID))
+_ = rmdir(ticketDir)
+
+print("PASS real socket IPC + UID-92/loginwindow(0,501) role isolation + atomic ticket consumer")

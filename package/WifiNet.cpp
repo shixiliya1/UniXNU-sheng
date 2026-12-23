@@ -918,7 +918,8 @@ int apple80211(bool set, apple80211req &rq) {
       gEnterpriseJoin = isEnterprise; gEnterpriseL2Up = false;
       if (isEnterprise) {
         gAuthLower = gReqAuthLower ? gReqAuthLower : 1;
-        gAuthUpper = reqAuthUpper;
+        gAuthUpper = reqAuthUpper ? reqAuthUpper :
+            (((entAkmMask & NW_EAP_AKM_WPA_8021X) && !(entAkmMask & ~NW_EAP_AKM_WPA_8021X)) ? 1u : 4u);
         if (entIeLen && entIeLen <= sizeof(gAssocRsnIe)) {
           memcpy(gAssocRsnIe, entIe, entIeLen);
           gAssocRsnIeLen = static_cast<uint16_t>(entIeLen);
@@ -970,6 +971,8 @@ int apple80211(bool set, apple80211req &rq) {
       if (!rq.req_data || rq.req_len < 0x10u) return 0;
       const size_t copyLen = rq.req_len < 256u ? rq.req_len : 256u;
       if (copy_in(rq, out.raw, copyLen)) return EFAULT;
+      const uint32_t kc_len = sheng_ent_u32_le(out.raw + 4);
+      const uint32_t kc_cipher = sheng_ent_u32_le(out.raw + 8);
       uint8_t pmk[32], ea[6]; int hasBssid = 0;
       int kind = sheng_wifi_parse_cipher_key(out.raw, copyLen, pmk, ea, &hasBssid);
       memset(out.raw, 0, copyLen);
@@ -977,9 +980,11 @@ int apple80211(bool set, apple80211req &rq) {
         int r = nw_wifi_set_pmk(hasBssid ? ea : nullptr, pmk, sizeof pmk);
         memset(pmk, 0, sizeof pmk);
         if (!r) sheng_wifi_wake();
+        log(6, "wifi-net: cipher key set cipher %u len %u kind %d rc %d", kc_cipher, kc_len, kind, r);
         return r ? EINVAL : 0;
       }
       memset(pmk, 0, sizeof pmk);
+      log(6, "wifi-net: cipher key set cipher %u len %u kind %d rc 0", kc_cipher, kc_len, kind);
       return kind == 0 ? 0 : EINVAL;
     }
     case kRsnIe: {
@@ -1112,7 +1117,7 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
-    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate || type == kCipherKey;
     bool repeat = false;
     if (joinState) {
       nw_wifi_status current; visible_status(current);

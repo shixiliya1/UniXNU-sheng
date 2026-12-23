@@ -101,6 +101,12 @@ int main() {
     assert(!memcmp(pmk, keybuf + 0x10, 32));
 
     memset(keybuf, 0, sizeof keybuf);
+    put32(keybuf + 0x00, 1); put32(keybuf + 0x04, 64); put32(keybuf + 0x08, 6);
+    for (int i = 0; i < 64; ++i) keybuf[0x10 + i] = uint8_t(0x40 + i);
+    assert(sheng_wifi_parse_cipher_key(keybuf, sizeof keybuf, pmk, bssid, &has_bssid) == 1);
+    assert(has_bssid == 0 && !memcmp(pmk, keybuf + 0x10, 32));
+
+    memset(keybuf, 0, sizeof keybuf);
     put32(keybuf + 0x00, 1); put32(keybuf + 0x04, 64); put32(keybuf + 0x08, 9);
     for (int i = 0; i < 64; ++i) keybuf[0x10 + i] = uint8_t(0x80 + i);
     assert(sheng_wifi_parse_cipher_key(keybuf, sizeof keybuf, pmk, bssid, &has_bssid) == 1);
