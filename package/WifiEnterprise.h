@@ -145,16 +145,17 @@ static inline uint32_t sheng_wifi_classify_enterprise(uint32_t key_length, uint3
   return mask;
 }
 
-/* Parse Apple80211 apple80211_key (kCipherKey type=3 SET) from eapolclient:
+/* Parse Apple80211 apple80211_key (kCipherKey type=3 SET, 148 B on macOS 27.3) from eapolclient:
  *   0x00: uint32_t version (1)
  *   0x04: uint32_t key_len
- *   0x08: uint32_t key_cipher_type (0=NONE clear, 6=PMK 32B, 9=MSK 32..64B -> first 32B)
+ *   0x08: uint32_t key_cipher_type (0=NONE clear, 6=PMK 32..64B, 9=MSK 32..64B -> first 32B)
  *   0x0c: uint16_t key_flags
  *   0x0e: uint16_t key_index
- *   0x10: uint8_t  key[128]
- *   0x90: uint32_t key_rsc_len
- *   0x94: uint8_t  key_rsc[16]
- *   0xa4: uint8_t  key_ea[6] (optional authenticator BSSID)
+ *   0x10: uint8_t  key[64] (0x10..0x4f)
+ *   0x50: uint32_t key_rsc_len
+ *   0x54: uint8_t  key_rsc[8]
+ *   0x5c: uint8_t  key_ea[6] (authenticator BSSID; 0xa4 fallback only for legacy >=170 B callers)
+ *   0x64..0x93: WoWL KCK/KEK (total 0x94 = 148 B)
  * Returns: 1 = valid 32B PMK extracted into out_pmk, 0 = CIPHER_NONE (ignore/clear), -1 = invalid. */
 static inline int sheng_wifi_parse_cipher_key(const uint8_t *buf, size_t len,
                                               uint8_t out_pmk[32],
@@ -175,9 +176,17 @@ static inline int sheng_wifi_parse_cipher_key(const uint8_t *buf, size_t len,
     return -1;
   }
   memcpy(out_pmk, buf + 0x10, 32);
-  if (out_bssid && out_has_bssid && len >= 0xaau) {
-    const uint8_t *ea = buf + 0xa4;
-    if ((ea[0] | ea[1] | ea[2] | ea[3] | ea[4] | ea[5]) != 0) {
+  if (out_bssid && out_has_bssid) {
+    const uint8_t *ea = NULL;
+    if (len >= 0x62u) {
+      const uint8_t *cand = buf + 0x5c;
+      if ((cand[0] | cand[1] | cand[2] | cand[3] | cand[4] | cand[5]) != 0) ea = cand;
+    }
+    if (!ea && len >= 0xaau) {
+      const uint8_t *cand = buf + 0xa4;
+      if ((cand[0] | cand[1] | cand[2] | cand[3] | cand[4] | cand[5]) != 0) ea = cand;
+    }
+    if (ea) {
       memcpy(out_bssid, ea, 6);
       *out_has_bssid = 1;
     }

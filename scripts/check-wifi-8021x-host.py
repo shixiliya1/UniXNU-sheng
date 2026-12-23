@@ -89,10 +89,27 @@ int main() {
     assert(sheng_wifi_parse_rsn_akms(bad_rsn, sizeof bad_rsn) == 0);
     assert(sheng_wifi_extract_rsn_ie(bad_rsn, sizeof bad_rsn, ie, sizeof ie, &ie_len) == 0 && ie_len == 0);
 
-    // apple80211_key decoding: PMK (cipher 6, 32B), MSK (cipher 9, 64B -> first 32B), clear (cipher 0), invalid.
-    uint8_t keybuf[180]; memset(keybuf, 0, sizeof keybuf);
+    // Live macOS 27.3 apple80211_key wire size: 148 B (0x94) with key_ea at 0x5c.
+    uint8_t key148[148]; memset(key148, 0, sizeof key148);
     uint8_t pmk[32], bssid[6]; int has_bssid = 0;
 
+    put32(key148 + 0x00, 1); put32(key148 + 0x04, 32); put32(key148 + 0x08, 6);
+    for (int i = 0; i < 32; ++i) key148[0x10 + i] = uint8_t(0x10 + i);
+    memcpy(key148 + 0x5c, "\x68\x28\xcf\x24\x93\x10", 6);
+    assert(sheng_wifi_parse_cipher_key(key148, sizeof key148, pmk, bssid, &has_bssid) == 1);
+    assert(has_bssid == 1 && !memcmp(bssid, "\x68\x28\xcf\x24\x93\x10", 6));
+    assert(!memcmp(pmk, key148 + 0x10, 32));
+
+    memset(key148, 0, sizeof key148);
+    put32(key148 + 0x00, 1); put32(key148 + 0x04, 64); put32(key148 + 0x08, 9);
+    for (int i = 0; i < 64; ++i) key148[0x10 + i] = uint8_t(0x80 + i);
+    memcpy(key148 + 0x5c, "\x02\x11\x22\x33\x44\x55", 6);
+    assert(sheng_wifi_parse_cipher_key(key148, sizeof key148, pmk, bssid, &has_bssid) == 1);
+    assert(has_bssid == 1 && !memcmp(bssid, "\x02\x11\x22\x33\x44\x55", 6));
+    assert(!memcmp(pmk, key148 + 0x10, 32));
+
+    // Legacy 180 B buffer with key_ea at 0xa4 fallback still works.
+    uint8_t keybuf[180]; memset(keybuf, 0, sizeof keybuf);
     put32(keybuf + 0x00, 1); put32(keybuf + 0x04, 32); put32(keybuf + 0x08, 6);
     for (int i = 0; i < 32; ++i) keybuf[0x10 + i] = uint8_t(0x10 + i);
     memcpy(keybuf + 0xa4, "\x02\xaa\xbb\xcc\xdd\xee", 6);

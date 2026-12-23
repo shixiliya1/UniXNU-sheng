@@ -176,6 +176,15 @@ class ShengBacklight : public IOService {
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
     uint64_t start = 0, period = 0;
     bool irqMode = false, published = false, blEnGate = true;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    bool lastPanelAwake = true;
+    void syncPanelAwake(bool awake, bool force = false) {
+        if (!force && awake == lastPanelAwake) return;
+        lastPanelAwake = awake;
+        setProperty("ShengPanelAwake", awake);
+        if (!force) messageClients(kIOMessageServicePropertyChange);
+    }
+#endif
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
 
@@ -410,9 +419,13 @@ class ShengBacklight : public IOService {
 #endif
     void setLevel(uint32_t value) {
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
-        target = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
-                                                                __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
-                                                                __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
+        const bool dark = lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                                             __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
+                                             __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0);
+        target = lid_backlight_level(scaled, dark);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (published) syncPanelAwake(!dark);
+#endif
         kick(0); kick(1);
         armTick();
     }
@@ -581,6 +594,11 @@ class ShengBacklight : public IOService {
         const bool impersonated = control == 1 && gAppleClass;
         publishCalibration();
         publish(level);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        syncPanelAwake(!lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                                           __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
+                                           __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0), true);
+#endif
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.

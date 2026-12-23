@@ -20,6 +20,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
@@ -65,7 +66,10 @@ static volatile bool gAwdlEnabled;
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
+#define SHENG_A80211_IOC_AUTH_TYPE         2
+#define SHENG_A80211_IOC_CIPHER_KEY        3
 #define SHENG_A80211_IOC_CARD_CAPS         12
+#define SHENG_A80211_IOC_RSN_IE            46
 #define SHENG_A80211_IOC_VIRTUAL_IF_CREATE 94
 #define SHENG_A80211_IOC_VIRTUAL_IF_DELETE 95
 #define SHENG_A80211_IOC_GATEWAY_ADDRESS   450
@@ -170,6 +174,7 @@ class ShengWifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengWifiUserClient)
     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
     bool administrator = false;
+    bool wlanAuthEntitled = false;
     bool isAwdl = false;
     IOBufferMemoryDescriptor *eventRingBuffer = nullptr;
     IOBufferMemoryDescriptor *eventRingState = nullptr;
@@ -183,6 +188,9 @@ public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
         administrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        OSObject *ent = copyClientEntitlement(owningTask, "com.apple.wlan.authentication");
+        wlanAuthEntitled = ent == kOSBooleanTrue;
+        OSSafeReleaseNULL(ent);
         return true;
     }
     void haltEventPipe() {
@@ -361,11 +369,15 @@ public:
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
             if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
-                if (set && !administrator) result = kIOReturnNotPrivileged;
+                int32_t reqType = 0;
+                memcpy(&reqType, input + kRequestAt + 16, 4);
+                const bool wlanAuthSetAllowed = !isAwdl && wlanAuthEntitled &&
+                    (reqType == SHENG_A80211_IOC_AUTH_TYPE ||
+                     reqType == SHENG_A80211_IOC_CIPHER_KEY ||
+                     reqType == SHENG_A80211_IOC_RSN_IE);
+                if (set && !administrator && !wlanAuthSetAllowed) result = kIOReturnNotPrivileged;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    int32_t reqType = 0;
-                    memcpy(&reqType, input + kRequestAt + 16, 4);
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
                     // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
                     // interface without modifying WifiNet.cpp or affecting awdl=0 boots.
