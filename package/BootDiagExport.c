@@ -191,7 +191,6 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CT
             d_touch_diag);
 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
-extern volatile uint32_t native_als_diag[8] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
@@ -208,14 +207,6 @@ static int unixnu_als SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_als,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
-  }
-  if (&native_als_diag && at + 16 < sizeof text) {
-    const volatile uint32_t *d = native_als_diag;
-    static const char f_als_qsh[] BDE_DC =
-        "als-qsh: resp=%u qerr=%u imsg=%u snserr=%u suid=%08x%08x mis=%u raw=%08x\n";
-    int n = snprintf(text + at, sizeof text - at, f_als_qsh,
-                     d[0], d[1], d[2], d[3], d[5], d[4], d[6], d[7]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_als_hid_stats && at + 16 < sizeof text) {
@@ -472,9 +463,11 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1024];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -520,6 +513,23 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
                  a[22], a[23], a[24], a[25], a[26], a[27]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+  if (&native_charge_thermal_stats) {
+    static const char f_ct[] BDE_DC =
+      "charger-thermal: fl=%x v=%d q=%d c=%d w=%d chg=%d usb=%d lvl=%x fcc=%d/%d sets=%d/%d res=%d/%d fault=%d ticks=%d\n";
+    const volatile int32_t *t = native_charge_thermal_stats;
+    int n = snprintf(text + at, sizeof text - at, f_ct,
+                     t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_usb_stats) {
+    static const char f_usb[] BDE_DC =
+      "usb-ucsi: st=%d ver=%x stat=%x cci=%x chg=%x role=%x n=%u retimer=%x pcs=%x rev=%u vbus=%x xhci=%x dev=%u\n";
+    const volatile uint32_t *u = native_usb_stats;
+    int n = snprintf(text + at, sizeof text - at, f_usb,
+                     (int)(u[40] & 0xffffu), u[40] >> 16, u[41], u[42], u[43],
+                     u[44], u[45], u[32], u[33], u[34], u[35], u[46], u[52]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
 #pragma clang diagnostic pop
   if (!at) return ENOTSUP;
   text[at] = 0;
@@ -528,6 +538,105 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS auth telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             d_chg_diag);
+
+// Read-only live QSH ALS, QRTR, TFTP and FastRPC sensorspd counters; reading never touches hardware or blocks.
+// Read with `sysctl -n kern.unixnu_als_diag`.
+extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
+extern char native_als_pkt_log[640] __attribute__((weak_import));
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
+extern char native_qrtr_text[96] __attribute__((weak_import));
+extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+extern char native_fastrpc_misses[192] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const size_t cap = 2304u;
+  char *text = IOMallocData(cap);
+  if (!text) return ENOMEM;
+  size_t at = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  if (&native_als_stats) {
+    static const char f_als[] BDE_DC =
+      "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n";
+    const volatile int32_t *a = native_als_stats;
+    int n = snprintf(text + at, cap - at, f_als,
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                     a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_ev_stats) {
+    static const char f_alsev[] BDE_DC =
+      "als-ev: rsp=%u rerr=%x suid=%x:%x src=%x mm=%u ev=%u ec=%u ids=%u,%u,%u,%u,%u,%u,%u,%u\n";
+    const volatile uint32_t *e = native_als_ev_stats;
+    int n = snprintf(text + at, cap - at, f_alsev,
+                     e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                     e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_pkt_log && native_als_pkt_log[0]) {
+    static const char f_alspkt[] BDE_DC = "als-pkt: %.639s\n";
+    int n = snprintf(text + at, cap - at, f_alspkt, native_als_pkt_log);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_qrtr_stats) {
+    static const char f_qrtr[] BDE_DC =
+      "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x res=%d\n";
+    const volatile int32_t *q = native_qrtr_stats;
+    int n = snprintf(text + at, cap - at, f_qrtr,
+                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+                     q[8], q[9], q[10], q[11], q[12], q[13], q[14]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_qrtr_text && native_qrtr_text[0]) {
+    static const char f_qt[] BDE_DC = "qrtr-svc: %.95s\n";
+    int n = snprintf(text + at, cap - at, f_qt, native_qrtr_text);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_tftp_stats) {
+    static const char f_tftp[] BDE_DC =
+      "tftp: att=%d rrq=%d wrq=%d srv=%d eno=%d rx=%d\n";
+    const volatile int32_t *t = native_tftp_stats;
+    int n = snprintf(text + at, cap - at, f_tftp,
+                     t[0], t[1], t[2], t[3], t[4], t[5]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_fastrpc_stats) {
+    static const char f_frpc[] BDE_DC =
+      "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d\n";
+    const volatile int32_t *f = native_fastrpc_stats;
+    int n = snprintf(text + at, cap - at, f_frpc,
+                     f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                     f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_fastrpc_misses && native_fastrpc_misses[0]) {
+    static const char f_fmiss[] BDE_DC = "fastrpc-miss: %.191s\n";
+    int n = snprintf(text + at, cap - at, f_fmiss, native_fastrpc_misses);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_hid_stats) {
+    static const char f_alshid[] BDE_DC =
+      "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
+    const volatile int32_t *h = native_als_hid_stats;
+    int n = snprintf(text + at, cap - at, f_alshid,
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+#pragma clang diagnostic pop
+  int error = ENOTSUP;
+  if (at) {
+    text[at] = 0;
+    error = SYSCTL_OUT(req, text, at + 1);
+  }
+  IOFreeData(text, cap);
+  return error;
+}
+static const char d_als_diag[] BDE_DC = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag, "A",
+            d_als_diag);
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
@@ -684,6 +793,10 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+extern volatile uint32_t native_touch_detect[3] __attribute__((weak_import));
+extern volatile uint32_t native_touch_filter[5] __attribute__((weak_import));
+extern uint32_t native_touch_pin_level(void) __attribute__((weak_import));
+extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -862,6 +975,22 @@ static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
 static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
+
+extern size_t qcom_dwc3_format_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&qcom_dwc3_format_diag) return ENOTSUP;
+  const size_t capacity = 4096u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = qcom_dwc3_format_diag(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_usb_diag[] BDE_DC = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1620,6 +1749,15 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
            &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
+    // Panel off and lid closed now; frames with fingers, collecting the reference, suppressed as a palm; frames skipped at rest;
+    // reference rebuilds after rest and after abnormal frames; the interrupt line.
+    static const char f_touch2[] BL_DC_STR = "[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\n";
+    DD_PUT(f_touch2, &native_legacy_panel_off ? native_legacy_panel_off : 0u,
+           &native_keyboard_lid_closed ? native_keyboard_lid_closed : 0u,
+           &native_touch_detect ? native_touch_detect[0] : 0u, &native_touch_detect ? native_touch_detect[1] : 0u,
+           &native_touch_detect ? native_touch_detect[2] : 0u, &native_touch_filter ? native_touch_filter[3] : 0u,
+           &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,
+           native_touch_pin_level ? native_touch_pin_level() : 2u);
   }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (&native_pen_thp_diag) {

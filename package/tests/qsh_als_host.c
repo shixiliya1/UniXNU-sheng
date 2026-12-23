@@ -6,6 +6,7 @@
 #include <string.h>
 #include "QcomQrtr.h"
 #include "QcomQshAls.h"
+#include "ShengAlsHidCore.h"
 
 static unsigned gChecks;
 #define CHECK(v) do { \
@@ -15,13 +16,12 @@ static unsigned gChecks;
 
 /* ---- Mock platform/QRTR shims for ShengAls.c ---- */
 extern volatile int32_t native_als_stats[16];
-extern volatile uint32_t native_als_diag[8];
-volatile int32_t native_als_hid_stats[8];
+extern volatile uint32_t native_als_ev_stats[16];
+extern char native_als_pkt_log[640];
 extern int sheng_als_enabled(void);
 extern void sheng_als_attach(void);
 extern void sheng_als_notify_manual(int32_t nits_16_16);
 extern void sheng_als_notify_display(int active);
-extern void sheng_als_set_suspended(int suspended);
 
 static uint32_t gBootAls;
 static uint64_t gNowMs;
@@ -31,13 +31,16 @@ static uint32_t gLastTxLen;
 static unsigned gTxCount;
 static unsigned gBlUpdates;
 static int32_t gLastBlNits;
-static unsigned gHidSamples;
+static int gHidActive;
+static unsigned gHidReports;
 static uint32_t gLastHidMlux;
 
-void sheng_als_hid_sample(uint32_t milli_lux)
+int sheng_als_hid_active(void) { return gHidActive; }
+
+void sheng_als_hid_report_lux(uint32_t mlux)
 {
-    gHidSamples++;
-    gLastHidMlux = milli_lux;
+    gHidReports++;
+    gLastHidMlux = mlux;
 }
 
 int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
@@ -228,122 +231,6 @@ static uint32_t decode_last_tx_msgid(void)
     return msg_id;
 }
 
-static void decode_last_tx_suspend(uint64_t *proc_out, uint64_t *deliv_out)
-{
-    CHECK(gLastTxLen > 32u + 12u);
-    const uint8_t *qmi = gLastTx + 32u;
-    uint16_t pb_len = qsh_rd16(qmi + 10);
-    const uint8_t *pb = qmi + 12u;
-    qshpb_reader r;
-    qshpb_reader_init(&r, pb, pb_len);
-    uint32_t f = 0, w = 0;
-    int found = 0;
-    *proc_out = 99u;
-    *deliv_out = 99u;
-    while (qshpb_next_field(&r, &f, &w) == QSHPB_OK) {
-        if (f == 3u) {
-            qshpb_reader sub;
-            CHECK(qshpb_get_submsg(&r, w, &sub) == QSHPB_OK);
-            uint32_t sf = 0, sw = 0;
-            while (qshpb_next_field(&sub, &sf, &sw) == QSHPB_OK) {
-                if (sf == 1u) {
-                    CHECK(qshpb_get_uint64(&sub, sw, proc_out) == QSHPB_OK);
-                } else if (sf == 2u) {
-                    CHECK(qshpb_get_uint64(&sub, sw, deliv_out) == QSHPB_OK);
-                } else {
-                    CHECK(qshpb_skip(&sub, sw) == QSHPB_OK);
-                }
-            }
-            found = 1;
-        } else {
-            CHECK(qshpb_skip(&r, w) == QSHPB_OK);
-        }
-    }
-    CHECK(found);
-}
-
-static void feed_resp(uint32_t src_node, uint32_t src_port, uint16_t res, uint16_t err,
-                      int has_r11, uint32_t r11)
-{
-    uint8_t qmi[32];
-    uint16_t at = 7u;
-    qmi[0] = QSH_QMI_TYPE_RESP;
-    qsh_wr16(qmi + 1, 1u);
-    qsh_wr16(qmi + 3, QSH_SNS_CLIENT_REQ_MSG);
-    qmi[at++] = 0x02u; qsh_wr16(qmi + at, 4u); at = (uint16_t)(at + 2u);
-    qsh_wr16(qmi + at, res); qsh_wr16(qmi + at + 2u, err); at = (uint16_t)(at + 4u);
-    if (has_r11) {
-        qmi[at++] = 0x11u; qsh_wr16(qmi + at, 4u); at = (uint16_t)(at + 2u);
-        wr32(qmi + at, r11); at = (uint16_t)(at + 4u);
-    }
-    qsh_wr16(qmi + 5, (uint16_t)(at - 7u));
-
-    uint32_t padded = ((uint32_t)at + 3u) & ~3u;
-    uint8_t pkt[32 + 32];
-    memset(pkt, 0, 32 + padded);
-    wr32(pkt + 0, 1u);
-    wr32(pkt + 4, QCOM_QRTR_DATA);
-    wr32(pkt + 8, src_node);
-    wr32(pkt + 12, src_port);
-    wr32(pkt + 20, at);
-    wr32(pkt + 24, 1u);
-    wr32(pkt + 28, 0x4001u);
-    memcpy(pkt + 32, qmi, at);
-    CHECK(qcom_qrtr_receive(&gQrtr, pkt, 32u + padded) == 0);
-}
-
-static size_t build_error_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t err_code)
-{
-    uint8_t inner[16];
-    qshpb_writer iw;
-    qshpb_writer_init(&iw, inner, sizeof inner);
-    qshpb_put_uint64(&iw, 1u, err_code);
-    CHECK(iw.err == QSHPB_OK);
-
-    qshpb_writer w;
-    size_t m1 = 0, m2 = 0;
-    qshpb_writer_init(&w, out, cap);
-    qshpb_submsg_begin(&w, 1u, &m1);
-    qshpb_put_fixed64(&w, 1u, src.low);
-    qshpb_put_fixed64(&w, 2u, src.high);
-    qshpb_submsg_end(&w, m1);
-    qshpb_submsg_begin(&w, 2u, &m2);
-    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_ERROR_EVENT);
-    qshpb_put_bytes(&w, 3u, inner, iw.pos);
-    qshpb_submsg_end(&w, m2);
-    CHECK(w.err == QSHPB_OK);
-    return w.pos;
-}
-
-static size_t build_multi_als_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t lux1_bits, uint32_t lux2_bits)
-{
-    uint8_t in1[16], in2[16];
-    qshpb_writer iw1, iw2;
-    qshpb_writer_init(&iw1, in1, sizeof in1);
-    qshpb_put_fixed32(&iw1, 1u, lux1_bits);
-    qshpb_writer_init(&iw2, in2, sizeof in2);
-    qshpb_put_fixed32(&iw2, 1u, lux2_bits);
-    CHECK(iw1.err == QSHPB_OK && iw2.err == QSHPB_OK);
-
-    qshpb_writer w;
-    size_t m1 = 0, m2a = 0, m2b = 0;
-    qshpb_writer_init(&w, out, cap);
-    qshpb_submsg_begin(&w, 1u, &m1);
-    qshpb_put_fixed64(&w, 1u, src.low);
-    qshpb_put_fixed64(&w, 2u, src.high);
-    qshpb_submsg_end(&w, m1);
-    qshpb_submsg_begin(&w, 2u, &m2a);
-    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
-    qshpb_put_bytes(&w, 3u, in1, iw1.pos);
-    qshpb_submsg_end(&w, m2a);
-    qshpb_submsg_begin(&w, 2u, &m2b);
-    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
-    qshpb_put_bytes(&w, 3u, in2, iw2.pos);
-    qshpb_submsg_end(&w, m2b);
-    CHECK(w.err == QSHPB_OK);
-    return w.pos;
-}
-
 static void test_pb_edge_cases(void)
 {
     /* Reject deprecated group, bad wire, overflow varint, truncated len */
@@ -502,83 +389,156 @@ static void test_lifecycle(void)
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((140000ull << 16) / 1000u));
-
-    /* als=3: feeds ShengAlsService HID samples and yields kernel backlight once CoreBrightness opens it */
-    gBootAls = 3u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gHidSamples = 0; gLastHidMlux = 0; gNowMs = 1000u;
-    memset((void *)native_als_hid_stats, 0, sizeof native_als_hid_stats);
+    /* macOS native CoreBrightness mode (sheng_als_hid_active == 1):
+     * ShengAls forwards hardware millilux to the IOHIDEventService and never competes with
+     * CoreBrightness by writing AppleARMBacklight directly. */
+    gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0;
+    gHidActive = 1; gHidReports = 0; gLastHidMlux = 0; gNowMs = 1000u;
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
-    CHECK(sheng_als_enabled() && native_als_stats[0] == 3);
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    /* Before CoreBrightness opens ShengAlsService: both HID sample and kernel fallback backlight run */
-    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(320.75f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gHidSamples == 1u && gLastHidMlux == 150000u && gBlUpdates == 1u);
-    /* Once CoreBrightness opens ShengAlsService: HID sample keeps flowing, kernel backlight yields */
-    native_als_hid_stats[0] = 3;
-    native_als_hid_stats[1] = 1;
-    gNowMs = 5000u;
-    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(5000.0f), 1);
-    feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gHidSamples == 2u && gLastHidMlux == 5000000u && gBlUpdates == 1u);
-    /* sheng_als_set_suspended(1) suppresses samples cleanly */
-    sheng_als_set_suspended(1);
-    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(200.0f), 1);
-    feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gHidSamples == 2u && native_als_stats[14] == 0);
-    sheng_als_set_suspended(0);
-    CHECK(native_als_stats[14] == 1);
-}
+    CHECK(gHidReports == 1u && gLastHidMlux == 320750u && gBlUpdates == 0u);
+    gHidActive = 0;
 
-static void test_apss_and_error_fallback(void)
-{
-    const QshSuid als = {0x4895ecea146f6a22ULL, 0x2a462eac2a9a1172ULL};
-    uint8_t pb[160];
-    uint64_t proc = 0, deliv = 0;
+    /* QMI RESP error extraction, error event decoding, and SUID mismatch telemetry */
+    uint8_t qresp[14];
+    qresp[0] = QSH_QMI_TYPE_RESP;
+    qsh_wr16(qresp + 1, 1u);
+    qsh_wr16(qresp + 3, QSH_SNS_CLIENT_REQ_MSG);
+    qsh_wr16(qresp + 5, 7u);
+    qresp[7] = 0x02u;
+    qsh_wr16(qresp + 8, 4u);
+    qsh_wr16(qresp + 10, 1u);   /* FAILURE */
+    qsh_wr16(qresp + 12, 48u);  /* ERR_INTERNAL */
+    uint32_t rerr = 0u;
+    CHECK(qsh_qmi_extract_resp_err(qresp, sizeof qresp, &rerr) == 0 && rerr == ((1u << 16) | 48u));
+    uint8_t rpkt[32 + sizeof qresp];
+    memset(rpkt, 0, sizeof rpkt);
+    wr32(rpkt + 0, 1u);
+    wr32(rpkt + 4, QCOM_QRTR_DATA);
+    wr32(rpkt + 8, 5u);
+    wr32(rpkt + 12, 0x10u);
+    wr32(rpkt + 20, (uint32_t)sizeof qresp);
+    wr32(rpkt + 24, 1u);
+    wr32(rpkt + 28, 0x4001u);
+    memcpy(rpkt + 32, qresp, sizeof qresp);
+    CHECK(qcom_qrtr_receive(&gQrtr, rpkt, sizeof rpkt) == 0);
+    CHECK(native_als_ev_stats[0] == 1u && native_als_ev_stats[1] == ((1u << 16) | 48u));
 
-    gBootAls = 1u; gTxCount = 0; gBlUpdates = 0; gNowMs = 1000u;
+    /* Error event (msg_id 129) records error code and msg_id ring */
+    uint8_t epay[8];
+    qshpb_writer ew;
+    qshpb_writer_init(&ew, epay, sizeof epay);
+    qshpb_put_uint64(&ew, 1u, 7u);
+    size_t em1 = 0, em2 = 0;
+    qshpb_writer w;
+    qshpb_writer_init(&w, pb, sizeof pb);
+    qshpb_submsg_begin(&w, 1u, &em1);
+    qshpb_put_fixed64(&w, 1u, als.low);
+    qshpb_put_fixed64(&w, 2u, als.high);
+    qshpb_submsg_end(&w, em1);
+    qshpb_submsg_begin(&w, 2u, &em2);
+    qshpb_put_fixed32(&w, 1u, 129u);
+    qshpb_put_bytes(&w, 3u, epay, ew.pos);
+    qshpb_submsg_end(&w, em2);
+    CHECK(w.err == QSHPB_OK);
+    feed_ind_pb(5u, 0x10u, pb, w.pos);
+    CHECK(native_als_ev_stats[7] == 7u && native_als_ev_stats[6] >= 3u);
+
+    /* Mismatched src_suid on STD_SENSOR_EVENT increments mismatch counter without accepting sample */
+    const QshSuid other = {0xDEADBEEF12345678ULL, 0xCAFEBABE87654321ULL};
+    const int32_t smp_before = native_als_stats[6];
+    n = build_als_event_pb(pb, sizeof pb, other, f32_bits(50.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(native_als_stats[6] == smp_before && native_als_ev_stats[5] == 1u);
+
+    /* SUID_EVENT with leading {0,0} prefers subsequent non-zero SUID */
+    uint8_t spay[80];
+    qshpb_writer sw;
+    size_t sm0 = 0, sm1 = 0;
+    qshpb_writer_init(&sw, spay, sizeof spay);
+    qshpb_put_bytes(&sw, 1u, (const uint8_t *)"ambient_light", 13u);
+    qshpb_submsg_begin(&sw, 2u, &sm0);
+    qshpb_put_fixed64(&sw, 1u, 0u);
+    qshpb_put_fixed64(&sw, 2u, 0u);
+    qshpb_submsg_end(&sw, sm0);
+    qshpb_submsg_begin(&sw, 2u, &sm1);
+    qshpb_put_fixed64(&sw, 1u, als.low);
+    qshpb_put_fixed64(&sw, 2u, als.high);
+    qshpb_submsg_end(&sw, sm1);
+    qshpb_writer_init(&w, pb, sizeof pb);
+    qshpb_submsg_begin(&w, 2u, &em2);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_SUID_EVENT);
+    qshpb_put_bytes(&w, 3u, spay, sw.pos);
+    qshpb_submsg_end(&w, em2);
+    QshEventParsed ev;
+    CHECK(qsh_pb_parse_client_event(pb, w.pos, &ev) == 0);
+    CHECK(ev.has_suid_resp && ev.suid_count == 2u && qsh_suid_eq(ev.found_suid, als));
+
+    /* SUID_EVENT carrying only {0,0} must not advance stage to enabled */
+    gBootAls = 2u; gTxCount = 0;
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
-    CHECK(native_als_diag[0] == 0u && native_als_diag[1] == 0u);
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(gTxCount == 1u);
+    const QshSuid zero = {0u, 0u};
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", zero);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 1u && native_als_stats[1] == 3);
+    CHECK(strstr(native_als_pkt_log, "768:") != NULL);
 
-    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x19u);
-    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
-    decode_last_tx_suspend(&proc, &deliv);
-    CHECK(proc == QSH_CLIENT_PROC_APSS && deliv == QSH_DELIVERY_NO_WAKEUP);
-
-    /* QMI response: OK then TLV 0x11 error */
-    feed_resp(5u, 0x19u, 0u, 0u, 1, 0u);
-    CHECK(native_als_diag[0] == 1u && native_als_diag[1] == 0u);
-    feed_resp(5u, 0x19u, 0u, 0u, 1, 4u);
-    CHECK(native_als_diag[0] == 2u && native_als_diag[1] == 4u);
-
-    size_t n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
-    feed_ind_pb(5u, 0x19u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
-    CHECK(native_als_diag[4] == (uint32_t)als.low && native_als_diag[5] == (uint32_t)(als.low >> 32));
-    decode_last_tx_suspend(&proc, &deliv);
-    CHECK(proc == QSH_CLIENT_PROC_APSS && deliv == QSH_DELIVERY_NO_WAKEUP);
-
-    /* Error event (130) triggers stream fallback (513) once; second error does not loop */
-    n = build_error_event_pb(pb, sizeof pb, als, 5u);
-    feed_ind_pb(5u, 0x19u, pb, n);
-    CHECK(native_als_diag[2] == QSH_MSGID_STD_ERROR_EVENT && native_als_diag[3] == 5u);
-    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_SENSOR_CFG);
-    feed_ind_pb(5u, 0x19u, pb, n);
-    CHECK(gTxCount == 3u);
-
-    /* Multi-event indication keeps newest lux sample in data_bits[0] */
-    n = build_multi_als_event_pb(pb, sizeof pb, als, f32_bits(50.0f), f32_bits(133.0f));
-    feed_ind_pb(5u, 0x19u, pb, n);
-    CHECK(native_als_stats[1] == 6 && native_als_stats[8] == 133000);
-    CHECK(native_als_diag[7] == f32_bits(133.0f));
-
-    /* Duplicate SUID_EVENT after st==6 must not reset state or resend enable */
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
-    feed_ind_pb(5u, 0x19u, pb, n);
-    CHECK(native_als_stats[1] == 6 && gTxCount == 3u);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+}
+
+static void test_als_hid_core(void)
+{
+    /* Millilux to integer lux rounding and saturation */
+    CHECK(sheng_als_mlux_to_lux(0u) == 0u);
+    CHECK(sheng_als_mlux_to_lux(499u) == 0u);
+    CHECK(sheng_als_mlux_to_lux(500u) == 1u);
+    CHECK(sheng_als_mlux_to_lux(1499u) == 1u);
+    CHECK(sheng_als_mlux_to_lux(1500u) == 2u);
+    CHECK(sheng_als_mlux_to_lux(320750u) == 321u);
+    CHECK(sheng_als_mlux_to_lux(SHENG_ALS_MAX_MILLILUX) == SHENG_ALS_HID_MAX_LUX);
+    CHECK(sheng_als_mlux_to_lux(0xffffffffu) == SHENG_ALS_HID_MAX_LUX);
+
+    /* ReportInterval clamping */
+    CHECK(sheng_als_clamp_report_interval_us(0u) == SHENG_ALS_HID_DEFAULT_INTERVAL_US);
+    CHECK(sheng_als_clamp_report_interval_us(1000u) == SHENG_ALS_HID_MIN_INTERVAL_US);
+    CHECK(sheng_als_clamp_report_interval_us(100000u) == 100000u);
+    CHECK(sheng_als_clamp_report_interval_us(99999999u) == SHENG_ALS_HID_MAX_INTERVAL_US);
+
+    /* Dispatch filter: first sample, change detection, interval gating, wrap safety */
+    ShengAlsHidFilter f;
+    sheng_als_hid_filter_init(&f, 250000u);
+    CHECK(sheng_als_hid_filter_accept(&f, 100u, 1000u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 100u, 1100u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1100u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1349u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1350u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 100u) == 1); /* clock rollback accepted */
+    sheng_als_hid_filter_set_interval(&f, 50000u);
+    CHECK(f.report_interval_us == 50000u);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 149u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 150u) == 1);
+
+    /* Built-in display container UUID matches NativeLegacyDisplay/NativeHidInput FNV-1a v5 format */
+    char u0[37], u1[37];
+    sheng_als_format_container_uuid(0x0123456789abcdefull, u0);
+    sheng_als_format_container_uuid(0x0123456789abcdefull, u1);
+    CHECK(strlen(u0) == 36u && strcmp(u0, u1) == 0);
+    CHECK(u0[8] == '-' && u0[13] == '-' && u0[18] == '-' && u0[23] == '-');
+    CHECK(u0[14] == '5');
+    CHECK(u0[19] == '8' || u0[19] == '9' || u0[19] == 'A' || u0[19] == 'B');
+    char u2[37];
+    sheng_als_format_container_uuid(0xfedcba9876543210ull, u2);
+    CHECK(strcmp(u0, u2) != 0);
 }
 
 int main(void)
@@ -587,7 +547,7 @@ int main(void)
     test_f32_to_millilux();
     test_controller_behavior();
     test_lifecycle();
-    test_apss_and_error_fallback();
+    test_als_hid_core();
     printf("PASS qsh_als: %u checks\n", gChecks);
     return 0;
 }
