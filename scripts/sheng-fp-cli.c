@@ -227,14 +227,26 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
         usleep(25000);
     }
     if (!detected) return 1; /* timeout */
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, buf, sizeof(buf), &st_rc) != 0) {
-        return -1;
+    /* Allow brief finger contact stabilization on the narrow side sensor before capturing. */
+    usleep(35000);
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, buf, sizeof(buf), &st_rc) != 0) {
+            return -1;
+        }
+        if (st_rc == 0) {
+            return 0;
+        }
+        if (attempt + 1u < 3u) {
+            ShengFpCtlStatus cur;
+            if (fp_get_status(fd, &cur) == 0 && cur.irq_level != 0) {
+                usleep(35000);
+                continue;
+            }
+        }
+        break;
     }
-    if (st_rc != 0) {
-        if (!quiet) printf("capture_image rc=%d (0x%x)\n", st_rc, (uint32_t)st_rc);
-        return 2; /* retryable capture error */
-    }
-    return 0;
+    if (!quiet) printf("capture_image rc=%d (0x%x)\n", st_rc, (uint32_t)st_rc);
+    return 2; /* retryable capture error */
 }
 
 static int wait_finger_up(int fd, unsigned max_ms)

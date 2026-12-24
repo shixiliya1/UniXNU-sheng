@@ -355,9 +355,17 @@ func fpServe() throws -> Never {
                 if isAuthRole {
                     activeAuth.register(request: args[2], pid: proc.processIdentifier)
                 }
+                var procWaited = false
                 defer {
                     if isAuthRole {
+                        errPipe.fileHandleForReading.readabilityHandler = nil
                         activeAuth.unregister(request: args[2])
+                    }
+                    if !procWaited {
+                        if proc.isRunning {
+                            proc.terminate()
+                        }
+                        proc.waitUntilExit()
                     }
                 }
 
@@ -372,20 +380,26 @@ func fpServe() throws -> Never {
                 let errLock = NSLock()
                 let writeLock = NSLock()
                 var errLines = [String]()
+                func sendLocked(_ msg: Data) throws {
+                    writeLock.lock()
+                    defer { writeLock.unlock() }
+                    try fpWrite(client, msg)
+                }
                 if isAuthRole {
                     let errHandle = errPipe.fileHandleForReading
                     errHandle.readabilityHandler = { h in
                         let chunk = h.availableData
-                        if chunk.isEmpty { return }
+                        if chunk.isEmpty {
+                            h.readabilityHandler = nil
+                            return
+                        }
                         let text = String(decoding: chunk, as: UTF8.self)
                         for line in text.split(separator: "\n") {
                             let s = String(line)
                             if let r = s.range(of: "event=mismatch count="),
                                let cnt = Int(s[r.upperBound...].prefix(while: { $0.isNumber })),
                                let msg = try? JSONSerialization.data(withJSONObject: ["activity": true, "mismatch": cnt]) {
-                                writeLock.lock()
-                                try? fpWrite(client, msg)
-                                writeLock.unlock()
+                                try? sendLocked(msg)
                             } else if !s.isEmpty {
                                 errLock.lock()
                                 errLines.append(s)
@@ -401,16 +415,12 @@ func fpServe() throws -> Never {
                        let state = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                        state["request"] as? String == args[2] {
                         if let msg = try? JSONSerialization.data(withJSONObject: ["activity": true]) {
-                            writeLock.lock()
-                            try fpWrite(client, msg)
-                            writeLock.unlock()
+                            try sendLocked(msg)
                         }
                         previous = data
                     } else if isAuthRole && ProcessInfo.processInfo.systemUptime - lastBeat >= 1.0 {
                         if let msg = try? JSONSerialization.data(withJSONObject: ["activity": true]) {
-                            writeLock.lock()
-                            try fpWrite(client, msg)
-                            writeLock.unlock()
+                            try sendLocked(msg)
                         }
                         lastBeat = ProcessInfo.processInfo.systemUptime
                     }
@@ -421,6 +431,7 @@ func fpServe() throws -> Never {
                 }
                 let output = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
+                procWaited = true
                 let text: String
                 if proc.terminationStatus == 0 {
                     text = String(decoding: output, as: UTF8.self)
@@ -433,9 +444,7 @@ func fpServe() throws -> Never {
                     text = String(decoding: output, as: UTF8.self)
                 }
                 if let msg = try? JSONSerialization.data(withJSONObject: [proc.terminationStatus == 0 ? "result" : "error": text]) {
-                    writeLock.lock()
-                    try fpWrite(client, msg)
-                    writeLock.unlock()
+                    try? sendLocked(msg)
                 }
             } catch {
                 try? fpWrite(client, JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
