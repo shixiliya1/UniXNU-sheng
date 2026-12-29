@@ -29,8 +29,8 @@ def check_board_toml() -> None:
 def check_driver_source(driver_path: Path) -> None:
     src = driver_path.read_text(encoding="utf-8")
     braces = src.count("{") - src.count("}")
-    ifs = len(re.findall(r"^\s*#if\b", src, re.M))
-    endifs = len(re.findall(r"^\s*#endif\b", src, re.M))
+    ifs = len(re.findall(r"^\s*#\s*(?:if|ifdef|ifndef)\b", src, re.M))
+    endifs = len(re.findall(r"^\s*#\s*endif\b", src, re.M))
     assert braces == 0, f"Unbalanced braces in {driver_path}: {braces}"
     assert ifs == endifs, f"Unbalanced #if/#endif in {driver_path}: {ifs - endifs}"
     for required in (
