@@ -747,6 +747,13 @@ revision = "b9dd283e650695ecda97f3a9ae8e56993ca423b9"
 command = "python3 scripts/check-sheng-dpu9-frontend-host.py && python3 scripts/check-dpu9-backend-host.py"
 result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. The staged backend matched full register programming through desktop rotation, split cursor crops and NV12/P010 movement, including a three-slot video case. With linear RGB and DP idle, 240 combined updates took 960 mock writes versus 19920 for forced full programming. The unmodified GOP header also passed the compatibility tests. Device retest pending."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-vmm-hide-policy-host.py"
+revision = "fc7d87db2d6136eced64d906e7a7fc723e0c140e"
+command = "python3 scripts/configure-dualboot.py --check && python3 scripts/check-vmm-hide-policy-host.py"
+result = "The single-layer macOS dual-boot configuration restores the 184-byte process list from d3f18ea. Only WindowServer was removed from the 5ec0ca9 list. The 967-byte boot command line adds log-display=1 and retains dpu-layers=1 and gpu-ifpc=0. Frame presentation needs a device test."
+
 [[area]]
 id = "input"
 status = "implemented"
