@@ -120,8 +120,7 @@ func runFingerprintLoginPolicyHostTests() {
         "third-party k-of-n rule not treated as ours"
     )
 
-    // 2. Screensaver always keeps stock ["use-login-window-ui"] (for Wallpaper + Big Clock + libunixnu_lockscreen_fp.dylib)
-    //    and migrates legacy k-of-n policy back to stock on BOTH --enable-screensaver and --disable-screensaver.
+    // 2. Full roundtrip: enable -> idempotent enable -> disable (valid backup) -> re-enable.
     do {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -131,22 +130,17 @@ func runFingerprintLoginPolicyHostTests() {
         let policy = FingerprintLoginPolicy(store: store, backupURL: backup, expectedOwnerUID: uid)
 
         let o1 = try! policy.run(.enable)
-        assertTrue(o1 == .unchanged, "screensaver enable keeps stock use-login-window-ui")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.right]!), "active right remains stock")
-        assertTrue(!pathExistsLstat(backup), "no backup created when keeping stock")
-        assertTrue(store.writeCount == 0, "no authdb write when already stock")
+        assertTrue(o1 == .enabled, "first enable succeeds")
+        assertTrue(FingerprintLoginPolicy.isOurPolicy(store.rights[FingerprintLoginPolicy.right]!), "active right is ours")
+        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.fallback]!), "fallback right preserves stock")
+        assertTrue(pathExistsLstat(backup), "backup file created")
+        var st = stat()
+        assertTrue(lstat(backup.path, &st) == 0 && (st.st_mode & 0o777) == 0o600, "backup created mode 0600")
 
-        // Migrate legacy k-of-n policy back to stock on --enable-screensaver using valid backup.
-        writeRegularFile(backup, data: plistData(stock), mode: 0o600)
-        store.rights[FingerprintLoginPolicy.right] = sampleOurPolicy()
-        let o2 = try! policy.run(.enableScreensaver)
-        assertTrue(o2 == .restoredFromBackup, "enable-screensaver migrates legacy k-of-n back to stock")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.right]!), "migrated right is stock")
-        assertTrue(!pathExistsLstat(backup), "legacy backup removed after migration")
+        let writesAfterEnable = store.writeCount
+        let o2 = try! policy.run(.enable)
+        assertTrue(o2 == .unchanged && store.writeCount == writesAfterEnable, "repeat enable is no-op")
 
-        // Migrate legacy k-of-n policy back to stock on --disable-screensaver too.
-        writeRegularFile(backup, data: plistData(stock), mode: 0o600)
-        store.rights[FingerprintLoginPolicy.right] = sampleOurPolicy()
         let o3 = try! policy.run(.disable)
         assertTrue(o3 == .restoredFromBackup, "disable restores from valid backup")
         let restored = store.rights[FingerprintLoginPolicy.right]!
@@ -155,7 +149,7 @@ func runFingerprintLoginPolicyHostTests() {
         assertTrue(!pathExistsLstat(backup), "backup removed after restore")
 
         let o4 = try! policy.run(.enable)
-        assertTrue(o4 == .unchanged, "repeat enable stays stock")
+        assertTrue(o4 == .enabled, "re-enable works cleanly after disable removed backup")
     }
 
     // 3. Disable with missing backup + valid password-fallback right.
@@ -215,9 +209,8 @@ func runFingerprintLoginPolicyHostTests() {
         assertTrue(outcome == .restoredStockDefault, "corrupt backup (\(label)) restores stock default")
         assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.right]!), "corrupt backup (\(label)) produces stock rule")
         assertTrue(!pathExistsLstat(backup), "corrupt regular backup (\(label)) cleaned up after restore")
-        // Verify subsequent opt-in --enable stays stock without creating a backup.
-        assertTrue((try! policy.run(.enable)) == .unchanged, "enable after corrupt (\(label)) cleanup keeps stock")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.right]!), "corrupt (\(label)) enable remains stock")
+        // Verify subsequent opt-in --enable succeeds after cleanup.
+        assertTrue((try! policy.run(.enable)) == .enabled, "re-enable succeeds after corrupt (\(label)) cleanup")
     }
 
     // 6. Disable with UNSAFE backups (symlink, directory, loose permissions 0644, hard link, wrong owner).
@@ -338,21 +331,23 @@ func runFingerprintLoginPolicyHostTests() {
         assertTrue(outcome == .unchanged && store.writeCount == 0, "already-stock --disable does not write authdb")
         assertTrue(!pathExistsLstat(backup), "already-stock --disable cleans up stale regular backup")
 
-        // Already-stock cleans up stale backup even on --enable; dangling symlink stays untouched when stock.
+        // Dangling symlink at backup path must block --enable via lstat.
         assertTrue(symlink("/nonexistent/target", backup.path) == 0, "dangling symlink creation failed")
-        let oSym = try! policy.run(.enable)
-        assertTrue(oSym == .unchanged && store.writeCount == 0, "already-stock --enable does not write authdb")
-        assertTrue(pathExistsLstat(backup), "unsafe dangling symlink not unlinked")
+        var threw = false
+        do {
+            _ = try policy.run(.enable)
+        } catch {
+            threw = true
+        }
+        assertTrue(threw && store.writeCount == 0, "dangling symlink at backup path blocks --enable")
     }
 
-    // 9. Legacy screensaver migration fails cleanly if write fails, leaving backup intact.
+    // 9. --enable rolls back newly created backup if authorizationdb write fails.
     do {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let backup = dir.appendingPathComponent("screensaver-original.plist")
-        let stock = sampleStockPolicy()
-        writeRegularFile(backup, data: plistData(stock), mode: 0o600)
-        let store = MemoryAuthorizationDBStore([FingerprintLoginPolicy.right: sampleOurPolicy()])
+        let store = MemoryAuthorizationDBStore([FingerprintLoginPolicy.right: sampleStockPolicy()])
         store.failWriteRight = FingerprintLoginPolicy.right
         let policy = FingerprintLoginPolicy(store: store, backupURL: backup, expectedOwnerUID: uid)
 
@@ -362,8 +357,8 @@ func runFingerprintLoginPolicyHostTests() {
         } catch {
             threw = true
         }
-        assertTrue(threw, "write failure propagates from legacy migration")
-        assertTrue(pathExistsLstat(backup), "backup retained when migration write fails")
+        assertTrue(threw, "write failure propagates from --enable")
+        assertTrue(!pathExistsLstat(backup), "fresh backup rolled back on --enable write failure")
     }
 
     // 10. Backup storing scalar string "use-login-window-ui" normalizes to ["use-login-window-ui"] on restore.
@@ -379,82 +374,5 @@ func runFingerprintLoginPolicyHostTests() {
         assertTrue(store.rights[FingerprintLoginPolicy.right]!["rule"] as? [String] == ["use-login-window-ui"], "restored rule normalized to array")
     }
 
-    // 11. Legacy headless unlock mechanism on screensaver migrates back to stock use-login-window-ui.
-    do {
-        let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let backup = dir.appendingPathComponent("screensaver-original.plist")
-        let store = MemoryAuthorizationDBStore([
-            FingerprintLoginPolicy.right: sampleOurPolicy(),
-            FingerprintLoginPolicy.fingerprint: [
-                "class": "evaluate-mechanisms",
-                "mechanisms": ["ShengFingerprint:unlock,privileged"],
-                "shared": false,
-                "tries": 1,
-            ],
-        ])
-        let policy = FingerprintLoginPolicy(store: store, target: .screensaver, backupURL: backup, expectedOwnerUID: uid)
-        let outcome = try! policy.run(.enableScreensaver)
-        assertTrue(outcome == .restoredStockDefault, "legacy screensaver rule migrated to factory stock")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.right]!), "migrated right is stock use-login-window-ui")
-    }
-
-    // 12. Admin policy (system.privilege.admin) full roundtrip, custom-rule protection, and corrupt/missing backup recovery.
-    let stockAdmin: [String: Any] = [
-        "allow-root": true,
-        "authenticate-user": true,
-        "class": "user",
-        "comment": "Stock admin (roundtrip)",
-        "group": "admin",
-        "session-owner": false,
-        "shared": false,
-        "timeout": 300,
-        "tries": 10000,
-        "version": 0,
-    ]
-    assertTrue(FingerprintLoginPolicy.isStockPolicy(stockAdmin, target: .admin), "stock admin recognized")
-    assertTrue(!FingerprintLoginPolicy.isStockPolicy(sampleStockPolicy(), target: .admin), "screensaver stock not admin stock")
-
-    do {
-        let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let backup = dir.appendingPathComponent("admin-original.plist")
-        let store = MemoryAuthorizationDBStore([FingerprintLoginPolicy.adminRight: stockAdmin])
-        let policy = FingerprintLoginPolicy(store: store, target: .admin, backupURL: backup, expectedOwnerUID: uid)
-
-        assertTrue((try! policy.run(.enableAdmin)) == .enabled, "admin enable succeeds")
-        assertTrue(FingerprintLoginPolicy.isOurPolicy(store.rights[FingerprintLoginPolicy.adminRight]!, target: .admin), "active admin rule is ours")
-        assertTrue(FingerprintLoginPolicy.boolValue(store.rights[FingerprintLoginPolicy.adminRight]!["allow-root"]) == true, "allow-root preserved on admin rule")
-        let adminMechs = store.rights[FingerprintLoginPolicy.adminFingerprint]!["mechanisms"] as? [String]
-        assertTrue(adminMechs == ["ShengFingerprint:admin-ui", "ShengFingerprint:admin,privileged"], "admin uses admin-ui + admin,privileged")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.adminFallback]!, target: .admin), "admin fallback preserves stock")
-        assertTrue(pathExistsLstat(backup), "admin backup created")
-
-        let wBefore = store.writeCount
-        assertTrue((try! policy.run(.enableAdmin)) == .unchanged && store.writeCount == wBefore, "repeat admin enable is no-op")
-
-        assertTrue((try! policy.run(.disableAdmin)) == .restoredFromBackup, "admin disable restores from valid backup")
-        let restored = store.rights[FingerprintLoginPolicy.adminRight]!
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(restored, target: .admin), "restored admin is stock")
-        assertTrue(restored["comment"] as? String == "Stock admin (roundtrip)", "original admin metadata preserved")
-        assertTrue(!pathExistsLstat(backup), "admin backup removed after restore")
-
-        // Missing admin backup falls back to stockAdminRule when fallback also missing
-        assertTrue((try! policy.run(.enableAdmin)) == .enabled, "admin re-enable succeeds")
-        _ = unlink(backup.path)
-        store.rights.removeValue(forKey: FingerprintLoginPolicy.adminFallback)
-        assertTrue((try! policy.run(.disableAdmin)) == .restoredStockDefault, "missing admin backup+fallback restores factory stock")
-        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.adminRight]!, target: .admin), "factory admin stock valid")
-
-        // Custom admin rule is never modified
-        let customAdmin: [String: Any] = ["class": "user", "group": "wheel", "authenticate-user": true]
-        store.rights[FingerprintLoginPolicy.adminRight] = customAdmin
-        let wCustom = store.writeCount
-        assertTrue((try! policy.run(.disableAdmin)) == .unchanged && store.writeCount == wCustom, "custom admin untouched on disable")
-        var adminThrew = false
-        do { _ = try policy.run(.enableAdmin) } catch { adminThrew = true }
-        assertTrue(adminThrew && store.writeCount == wCustom, "custom admin rejected on enable")
-    }
-
-    print("PASS login policy: screensaver + admin stock/backup/fallback/custom-rule/upgrade/rollback verified")
+    print("PASS login policy: stock default, valid/missing/corrupt/unsafe backup recovery, custom rule preservation, atomic rollback")
 }

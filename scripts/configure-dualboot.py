@@ -47,6 +47,13 @@ def validate_config(cfg):
     if not isinstance(kargs, list) or 'native-ufs-unixnu=1' not in kargs:
         errors.append('macOS payload.kernel_args must contain "native-ufs-unixnu=1"')
     else:
+        for key, value in (('dpu-layers', '1'), ('gpu-ifpc', '0')):
+            entries = [arg for arg in kargs if arg.partition('=')[0] == key]
+            if entries != [f'{key}={value}']:
+                errors.append(f'Expected a single {key}={value} in macOS payload.kernel_args')
+        for arg in kargs:
+            if arg.partition('=')[0] in ('data-reset', 'aks-data-identity'):
+                errors.append(f'Existing dual-boot Data and keychain require omitting {arg.partition("=")[0]}')
         joined_bytes = len(' '.join(kargs).encode('utf-8'))
         if joined_bytes >= MAX_KERNEL_ARGS_BYTES:
             errors.append(

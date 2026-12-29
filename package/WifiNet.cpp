@@ -98,7 +98,8 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15, kEvRsnHandshakeDone = 20 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
+       kEvScanCacheUpdated = 15, kEvRsnHandshakeDone = 20 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -197,6 +198,13 @@ unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+// The scan submitted to the module: recorded channels are only marked once it completes successfully as a wildcard sweep.
+struct {
+  uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES];
+  uint32_t count;
+  bool wildcard, success;
+  unsigned active;
+} gScanPending;
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
@@ -238,6 +246,8 @@ void post_link_down(bool involuntary, int reason) {
   post_link(false);
   memset(&gAir, 0, sizeof gAir);
   gLastPsScanMs = 0;
+  __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+  gScanPending.success = false;
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
   bssid_changed_event bev{}; bev.reason = kBssidChangeLinkDown;
@@ -295,10 +305,25 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); post_event(kEvScanCacheUpdated, nullptr, 0); }
+void on_scan_done(int success) {
+  const uint64_t now = continuous_ms();
+  const bool active = __atomic_exchange_n(&gScanPending.active, 0u, __ATOMIC_ACQ_REL) != 0u;
+  gScanPending.success = false;
+  if (success && active) {
+    if (gScanPending.wildcard) sheng_wifi_air_mark(&gAir, gScanPending.mhz, gScanPending.count, now);
+    gScanPending.success = true;
+  }
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);
+}
+void on_scan_cache_updated() {
+  if (gPower && gScanPending.success) post_event(kEvScanCacheUpdated, nullptr, 0);
+  gScanPending.success = false;
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
-void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+void cached_scan_done(thread_call_param_t, thread_call_param_t) {
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);
+}
 void on_enterprise_associated(const uint8_t bssid[6]) {
   (void)bssid;
   if (!gPower || gLinkSuppressed || !gEnterpriseJoin) return;
@@ -624,7 +649,8 @@ void on_rx_packet_ex(void *context, size_t length, nw_packet_reader reader, uint
 void on_rx_packet(void *context, size_t length, nw_packet_reader reader) { on_rx_packet_ex(context, length, reader, 0u); }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet_ex(const_cast<uint8_t *>(eth), length, flat_read, 0u); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, on_rx_packet_ex, on_enterprise_associated };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, on_rx_packet_ex,
+                                        on_scan_cache_updated, on_enterprise_associated };
 
 // ---- the interface ----
 #endif
@@ -851,12 +877,20 @@ int apple80211(bool set, apple80211req &rq) {
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
       gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      if (!merged) {
+        gScanPending.count = frequencies;
+        if (frequencies) memcpy(gScanPending.mhz, mhz, frequencies * sizeof(uint32_t));
+        gScanPending.wildcard = !ssid || !ssidLength;
+        gScanPending.success = false;
+        __atomic_store_n(&gScanPending.active, 1u, __ATOMIC_RELEASE);
+        gLastPsScanMs = now;
+      }
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
-      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
-      if (!merged) {
-        sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
-        gLastPsScanMs = now;
+      if (result) {
+        if (!merged) __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        return ENETDOWN;
       }
       sheng_wifi_wake(); return 0; }
     case kAssociate: {
@@ -994,7 +1028,10 @@ int apple80211(bool set, apple80211req &rq) {
       gAssocRsnIeLen = static_cast<uint16_t>(rq.req_len);
       return 0;
     }
-    case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kAbortScan:
+      __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+      gScanPending.success = false;
+      return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     case kVirtualIfState: {
       // Verified 26C5035r setVIRTUAL_IF_STATE: 20-byte apple80211_virtual_if_state
       // ({isActive, type, apple80211_channel}) sent by wifip2pd on en0 when awdl0 activates.

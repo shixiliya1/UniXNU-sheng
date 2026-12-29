@@ -652,7 +652,7 @@ static void testGpuRestartSafetyGate(void)
         CHECK(m.raw_gx_reads == 0u && m.raw_gx_writes == 0u);
     }
 
-    /* 2. Live GMU with gpu-ifpc=1 and wake OK + GX clean -> FAIL_CLOSED_GMU (NO RBBM_SW_RESET_CMD, diag readable) */
+    /* 2. Live GMU with IFPC enabled and wake OK + GX clean -> FAIL_CLOSED_GMU (NO RBBM_SW_RESET_CMD, diag readable) */
     {
         GuardMock m;
         sheng_gpu_restart_gate_result g{};

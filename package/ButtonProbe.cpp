@@ -21,6 +21,10 @@ extern "C" {
 #include "BootResetCore.h"
 #include "ShengSleep.h"
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
+#endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -198,11 +202,18 @@ void buttonsThread(void *, wait_result_t) {
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
+    // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
+    // Sleep on release if locked and lit. A fresh press on a dark panel requests user activity and consumes the press.
+    bool physicalPowerDown = false;
+    bool lockScreenPowerSleep = false;
 #endif
     for (;;) {
         uint32_t mask = pressed();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool physicalPower = (mask & kReportPower) != 0;
+        const bool physicalPowerPressed = physicalPower && !physicalPowerDown;
+        const bool physicalPowerReleased = !physicalPower && physicalPowerDown;
+        physicalPowerDown = physicalPower;
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
         }
@@ -213,6 +224,7 @@ void buttonsThread(void *, wait_result_t) {
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
+            lockScreenPowerSleep = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -221,16 +233,34 @@ void buttonsThread(void *, wait_result_t) {
                                (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0);
         const bool lidClosed = &native_keyboard_lid_closed &&
                                __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0;
-        if (sheng_sleep_power_should_wake_display(swallow, (mask & kReportPower) != 0, (last & kReportPower) != 0,
+        if (sheng_sleep_power_should_wake_display(swallow, physicalPowerPressed, (last & kReportPower) != 0,
                                                   panelDark ? 1 : 0, lidClosed ? 1 : 0)) {
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
             swallow = 1;
             __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
             mask &= ~kReportPower;
             powerHoldUntil = 0;
+            lockScreenPowerSleep = false;
+        }
+        if (!swallow) {
+            if (physicalPowerPressed) {
+                const bool panelOff = &native_legacy_panel_off &&
+                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+                if (!panelOff) {
+                    bool locked = false;
+                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
+                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
+                    if (locked) lockScreenPowerSleep = true;
+                }
+            }
+            if (lockScreenPowerSleep) mask &= ~kReportPower;
+            if (physicalPowerReleased && lockScreenPowerSleep) {
+                lockScreenPowerSleep = false;
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+            }
         }
         const uint64_t nowAbs = mach_absolute_time();
-        if (!swallow) {
+        if (!swallow && !lockScreenPowerSleep) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
                 powerHoldUntil = nowAbs + powerHoldDelta;
             } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {

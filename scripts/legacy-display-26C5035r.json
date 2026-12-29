@@ -1956,7 +1956,6 @@
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
-  "cancelSwapsAfterTimeout": 470,
   "setNotifyTagMaskGated": 318,
   "factoryPortal": 361,
   "executeFactoryConfigurations": 362,
@@ -1971,7 +1970,10 @@
   "swapSetColorMatrix": 343,
   "setBlock": 332,
   "finfoSupportIOSharedQueue": 461,
-  "protectionBits": 367
+  "protectionBits": 367,
+  "are_timings_enabled": 470,
+  "clear_up_swap_queue_gated": 471,
+  "getDigitalModeBlock": 333
  },
  "leaves": [],
  "prototypes": {
@@ -1986,7 +1988,6 @@
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
-  "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
   "create_default_fb_surface": "void create_default_fb_surface()",
   "setNotifyTagMaskGated": "IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0",
   "factoryPortal": "IOReturn factoryPortal(void *,task_t)=0",
@@ -2002,7 +2003,10 @@
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
   "setBlock": "IOReturn setBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,const uint8_t *,unsigned long)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
-  "protectionBits": "uint64_t protectionBits()"
+  "protectionBits": "uint64_t protectionBits()",
+  "are_timings_enabled": "bool are_timings_enabled() const",
+  "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
+  "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2031,7 +2035,9 @@
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
-  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954"
+  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954",
+  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc",
+  "__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject": "0xfffffe000ac2baec"
  },
  "checks": [
   [
@@ -2313,10 +2319,6 @@
   "setBlock": [
    "opaque332_141318",
    "EP4taskjjPKyjPKhm"
-  ],
-  "opaque333": [
-   "opaque333_112619",
-   "Ev"
   ],
   "opaque334": [
    "opaque334_114864",
@@ -2858,14 +2860,6 @@
    "opaque469_114276",
    "Ev"
   ],
-  "cancelSwapsAfterTimeout": [
-   "opaque470_169538",
-   "Ev"
-  ],
-  "opaque471": [
-   "opaque471_150913",
-   "Ev"
-  ],
   "opaque472": [
    "opaque472_150163",
    "Ev"
@@ -2933,6 +2927,18 @@
   "swapSetColorMatrix": [
    "opaque343_100630",
    "EPvjj"
+  ],
+  "are_timings_enabled": [
+   "are_timings_enabled",
+   "Ev"
+  ],
+  "clear_up_swap_queue_gated": [
+   "clear_up_swap_queue_gated",
+   "Ev"
+  ],
+  "getDigitalModeBlock": [
+   "opaque333_35712",
+   "EP4taskjjPKyjPhm"
   ]
  },
  "caller_diversity": {},

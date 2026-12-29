@@ -66,7 +66,8 @@ def check_legacy_abi() -> None:
         slot = abi["methods"].get(base)
         if slot is None:
             slot = int(base[len("opaque"):])
-        mangled = f"_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
+        cv = "K" if abi["prototypes"].get(base, "").endswith(" const") else ""
+        mangled = f"_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
         want = int(slots[slot][1], 16)
         got = gen_mod.discriminator(mangled)
         assert got == want, f"Slot {slot} ({base} -> {mangled}) discriminator {got:#x} != {want:#x}"
