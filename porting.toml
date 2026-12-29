@@ -890,6 +890,13 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-vmm-hide-policy-host.py && python3 scripts/check-touch-lid-host.py && python3 scripts/check-touch-wake-host.py"
 result = "The pinned macOS process matcher accepted WindowServer and rejected partial and case-changed names. The entry list fits in 197 bytes and the iPadOS fixture has no such list. The touch lid and wake host models passed."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/aks-associate/test-policy.c"
+revision = "58d64dd5306af8a5831f735771bef8ae02c815f1"
+command = "cc -std=c11 -Wall -Wextra -Werror scripts/aks-associate/test-policy.c -o /tmp/sheng-first-use && /tmp/sheng-first-use"
+result = "The optional first-association utility passed 583 synthetic policy cases covering owner, confirmation, authentication, unexpected states, write refusal and readback. A local synthetic addon test also covered inclusion and exclusion of the tool. No account or device was changed. Hardware association, reboot, Touch ID unlock and retention of existing keychain items require separate validation."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
