@@ -21,12 +21,12 @@ PATCH = (ROOT.parent / 'UniXNU' / 'profiles' / 'os' / 'macos-27.3-26C5035r' / 'p
 # ControlCenter (whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1),
 # wifip2pd (which rejects all XPC clients for AWDL/AirDrop while kern.hv_vmm_present reads 1), and
 # Weather/WeatherWidget (whose VFX.framework disables Tier-2 argument-buffer encoding while kern.hv_vmm_present reads 1).
-# WindowServer must see the physical internal display to offer independent YUV planes.
+# WindowServer keeps the stable single-layer composition path.
 REQUIRED = ('adid', 'fairplayd', 'fairplaydeviceidentityd', 'akd', 'corebrightnessd', 'apsd', 'identityservicesd',
             'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter', 'wifip2pd',
-            'Weather', 'WeatherWidget', 'WindowServer')
+            'Weather', 'WeatherWidget')
 # Readers that must keep seeing the virtual machine (AMFI reads the device tree; these read the sysctl).
-NOT_HIDDEN = ('WindowServerHelper', 'windowserver', 'WindowServe', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p',
+NOT_HIDDEN = ('WindowServer', 'WindowServerHelper', 'windowserver', 'WindowServe', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p',
               'WeatherApp', 'WeatherIntents')
 
 
@@ -57,6 +57,7 @@ def main() -> None:
     assert all(0 < len(n) <= 32 for n in names), f'a name is empty or longer than proc_best_name: {names}'
     assert not set(REQUIRED) - set(names), f'vmm-hide misses {sorted(set(REQUIRED) - set(names))}'
 
+    assert not set(names).intersection(NOT_HIDDEN), 'unexpected hidden process'
     matcher = kernel_matcher()
     with tempfile.TemporaryDirectory(prefix='sheng-vmm-hide-') as tmp_s:
         tmp = Path(tmp_s)

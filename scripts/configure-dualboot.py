@@ -47,7 +47,7 @@ def validate_config(cfg):
     if not isinstance(kargs, list) or 'native-ufs-unixnu=1' not in kargs:
         errors.append('macOS payload.kernel_args must contain "native-ufs-unixnu=1"')
     else:
-        for key, value in (('dpu-layers', '1'), ('gpu-ifpc', '0')):
+        for key, value in (('dpu-layers', '1'), ('gpu-ifpc', '0'), ('log-display', '1')):
             entries = [arg for arg in kargs if arg.partition('=')[0] == key]
             if entries != [f'{key}={value}']:
                 errors.append(f'Expected a single {key}={value} in macOS payload.kernel_args')

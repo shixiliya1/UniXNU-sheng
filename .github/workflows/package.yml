@@ -555,6 +555,7 @@ jobs:
           umask 077
           exec >"$RUNNER_TEMP/sheng-private/host-tests.log" 2>&1
           python3 device/scripts/check-qsh-als-host.py
+          python3 device/scripts/check-vmm-hide-policy-host.py
           python3 device/scripts/check-fingerprint-app-host.py
           python3 device/scripts/check-focus-pen-host.py
           if [ "$(uname -m)" = "arm64" ]; then
