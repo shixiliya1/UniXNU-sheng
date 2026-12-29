@@ -207,6 +207,18 @@ jobs:
           python3 device/scripts/check-promotion-display.py UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
           grep -q 'native-ufs-unixnu' device/drivers/ShengUfs/NativeUfs.cpp
 
+      - name: Prepare and verify both signed Touch ID firmware files before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          exec >"$RUNNER_TEMP/sheng-private/firmware.log" 2>&1
+          python3 device/scripts/download-sheng-firmware.py
+          python3 device/scripts/extract-sheng-firmware.py --delete-archive
+          python3 device/scripts/stage-fingerprint-firmware.py "$RUNNER_TEMP/fingerprint-preflight"
+          test -s "$RUNNER_TEMP/fingerprint-preflight/firmware/qcom/sm8550/sheng/fpcsheng.mbn"
+          test -s "$RUNNER_TEMP/fingerprint-preflight/firmware/qcom/sm8550/sheng/keymint.mbn"
+
       - name: Prepare macos-26-intel symlink
         if: runner.arch == 'X64'
         run: |
@@ -560,6 +572,14 @@ jobs:
           python3 uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/Test/test_memory_map.py
           python3 UniXNU/scripts/porting-record.py check --device device
 
+      - name: Validate native Touch ID runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          exec >"$RUNNER_TEMP/sheng-private/native-touchid.log" 2>&1
+          python3 UniXNU/scripts/check-fingerprint-runtime-host.py --device "$GITHUB_WORKSPACE/device"
+
       - name: Build images
         id: build-images
         working-directory: device
@@ -583,14 +603,6 @@ jobs:
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
-
-      - name: Validate native Touch ID runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          exec >"$RUNNER_TEMP/sheng-private/native-touchid.log" 2>&1
-          python3 UniXNU/scripts/check-fingerprint-runtime-host.py --device "$GITHUB_WORKSPACE/device"
 
       - name: Verify boot.img size, v4 header, and unchanged golden data.dbr
         env:
