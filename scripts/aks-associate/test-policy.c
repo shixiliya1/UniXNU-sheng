@@ -63,7 +63,7 @@ int main(void) {
             Snapshot test={true,f,(Disk)disk};
             if (disk!=DiskMissing || f!=6) {
                 x=m; x.reads[0]=test;
-                expect(x,disk==DiskPresent && !(f&2) ? ResultAlready : ResultCheck,0,0);
+                expect(x,disk==DiskPresent && !(f&2) && (f & ~UINT64_C(0x17))==0 ? ResultAlready : ResultCheck,0,0);
                 x=m; x.reads[1]=test; expect(x,ResultChanged,1,0);
             }
             if (disk!=DiskPresent || f!=4) {

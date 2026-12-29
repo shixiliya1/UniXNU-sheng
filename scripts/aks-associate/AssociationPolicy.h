@@ -26,6 +26,7 @@ typedef enum {
 
 static inline State classify(Snapshot s) {
     if (!s.queried || s.disk == DiskUnknown) return Unavailable;
+    if (s.flags & ~(uint64_t)(AKS_LOCKED | AKS_NO_PIN | AKS_UNLOCKED_ONCE | AKS_BIO_WINDOW)) return NeedsReview;
     if ((s.flags & AKS_NO_PIN) == 0)
         return s.disk == DiskPresent ? Existing : NeedsReview;
     // A partially provisioned file, transient lock or unknown flags require review.

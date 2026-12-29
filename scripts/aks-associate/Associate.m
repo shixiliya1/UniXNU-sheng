@@ -149,7 +149,7 @@ static int display(Snapshot state) {
            state.disk == DiskMissing ? "absent" : state.disk == DiskPresent ? "present" : "unverified");
     switch (classify(state)) {
         case FirstUse: puts("State: first association available."); return 0;
-        case Existing: puts("State: already associated. No change."); return 0;
+        case Existing: puts("Existing keybag. Account association not verified. No change."); return 0;
         default: fputs("State requires review. Do not reset the keybag.\n",stderr); return 3;
     }
 }
@@ -176,9 +176,9 @@ int main(int argc, char **argv) {
             Result result = run_association(&ops, &ctx);
             switch (result) {
                 case ResultOK:
-                    puts("Associated. Login password unchanged. Keep this session open and run --status.");
+                    puts("First set acknowledged and protected state read back. Keep this session open and run --status.");
                     break;
-                case ResultAlready: puts("Already associated. No change."); break;
+                case ResultAlready: fputs("Existing keybag. Account association not verified. No change.\n",stderr); rc = 3; break;
                 case ResultOwner: fputs("Local owner required. No change.\n",stderr); rc = 3; break;
                 case ResultCheck: fputs("Not a verified first-use state. No change.\n",stderr); rc = 3; break;
                 case ResultCancel: fputs("Cancelled. No change.\n",stderr); rc = 4; break;

@@ -27,4 +27,4 @@ exe.chmod(0o755)
 subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', pagesize, '--options', 'runtime',
                 '--identifier', 'org.unixnu.sheng.aks-associate', str(exe)], check=True)
 subprocess.run(['codesign', '--verify', '--strict', str(exe)], check=True)
-subprocess.run(['xcrun', 'lipo', '-verify_arch', 'arm64', str(exe)], check=True)
+subprocess.run(['xcrun', 'lipo', str(exe), '-verify_arch', 'arm64'], check=True)
