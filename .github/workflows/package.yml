@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sheng-v111-${{ github.ref }}
+  group: sheng-v111-${{ github.ref }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 jobs:
