@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   images:
-    if: github.repository == 'shixiliya1/UniXNU-sheng' && github.ref == 'refs/heads/build/sheng-v111-single'
+    if: github.repository == 'shixiliya1/UniXNU-sheng' && github.ref == 'refs/heads/build/sheng-v111-aks'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     env:
@@ -60,7 +60,7 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/sheng-private"
           cat > "$GITHUB_OUTPUT" <<'PINS'
           core_repo=shixiliya1/UniXNU
-          core_ref=36faf8746d36e99d1521fc606a628cbb89dccb71
+          core_ref=4b8b456b5f3bb340c2e596a0fae1b06b1f02f503
           nativemetal_repo=shixiliya1/NativeMetal
           nativemetal_ref=f2c87d145c2bd42fa2277eeea39254718e5e711e
           uefi_repo=shixiliya1/uefi-sheng
@@ -120,6 +120,20 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build the opt-in AKS owner utility and test first-use policy without device data
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          exec >"$RUNNER_TEMP/sheng-private/aks-host.log" 2>&1
+          xcrun clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            device/scripts/aks-associate/test-policy.c -o "$RUNNER_TEMP/test-aks-first-use"
+          "$RUNNER_TEMP/test-aks-first-use"
+          python3 device/scripts/build-aks-associate.py "$RUNNER_TEMP/aks-helper"
+          python3 UniXNU/scripts/check-fingerprint-runtime-host.py --synthetic
+          git -C UniXNU/drivers/AppleKeyStoreState rev-parse HEAD | grep -Fxq '25b0619fcd700be9e3d0289c7a6b7404a6f69df5'
+          git -C device/drivers/NativeTouchID rev-parse HEAD | grep -Fxq 'efd6177d0dc3057c9be8e8e601cdad8f61c10648'
 
       - name: Tune concurrency on macos-26-intel
         if: runner.arch == 'X64'
