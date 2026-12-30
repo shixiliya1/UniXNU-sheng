@@ -987,20 +987,32 @@ require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParav
 IRIS_OUT = board_dir / 'qcom-iris'
 IRIS_OUT.mkdir(parents=True, exist_ok=True)
 input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qcom-iris.py', IRIS, IRIS_OUT / 'c',
-    '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+    '--tree', ROOT] + (['--encode'] if MACOS else []), text=True).splitlines() if line.startswith('OBJ ')]
 for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
     compile_c(ROOT / 'kits/Sm8550Platform' / (stem + '.c'), IRIS_OUT / (stem + '.o'))
     input_objects.append(IRIS_OUT / (stem + '.o'))
 iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
-for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
-            IRIS / 'kernel/VtParavirt.cpp'):
-    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
-     IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
-input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
-                  IRIS_OUT / 'VtParavirt.late.o']
-print('Video: the iris decoder device and the VideoToolbox host')
+iris_platform = [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp',
+                 IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp']
+iris_bridges = ['VtParavirt']
+if MACOS:
+    require((IRIS / 'kernel/AppleVideo.cpp').is_file() and (IRIS / 'kernel/AppleVideo.h').is_file(),
+            'native macOS video bridge missing from the QcomIris pin')
+    iris_flags += ('-DSHENG_IRIS_APPLE_VIDEO=1', '-DQCOM_IRIS_ENABLE_ENCODER=1', '-DQCOM_IRIS_HEAP_TABLES=1')
+    iris_bridges.append('AppleVideo')
+for src in iris_platform:
+    obj = IRIS_OUT / (src.stem + '.o')
+    compile_cpp(src, obj, iris_flags + ('-Oz',))
+    input_objects.append(obj)
+for stem in iris_bridges:
+    bridge = IRIS_OUT / (stem + '.o')
+    late = IRIS_OUT / (stem + '.late.o')
+    compile_cpp(IRIS / 'kernel' / (stem + '.cpp'), bridge, iris_flags + ('-Oz',))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_' + stem + '.cpp', bridge, late])
+    input_objects.append(late)
+print('Video: IrisMedia with ' + ', '.join(iris_bridges) + ' (exclusive selection)')
 CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
            (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
 HAS_UVC = False
