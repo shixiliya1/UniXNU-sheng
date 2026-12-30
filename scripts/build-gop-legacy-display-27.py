@@ -1019,16 +1019,16 @@ if MACOS:
     iris_flags += ('-DSHENG_IRIS_APPLE_VIDEO=1', '-DQCOM_IRIS_ENABLE_ENCODER=1', '-DQCOM_IRIS_HEAP_TABLES=1')
     iris_bridges.append('AppleVideo')
 for src in iris_platform:
-    obj = IRIS_OUT / (src.stem + '.o')
-    compile_cpp(src, obj, iris_flags + ('-Oz',))
-    input_objects.append(obj)
+    iris_obj = IRIS_OUT / (src.stem + '.o')
+    compile_cpp(src, iris_obj, iris_flags + ('-Oz',))
+    input_objects.append(iris_obj)
 for stem in iris_bridges:
     bridge = IRIS_OUT / (stem + '.o')
-    late = IRIS_OUT / (stem + '.late.o')
+    iris_late = IRIS_OUT / (stem + '.late.o')
     compile_cpp(IRIS / 'kernel' / (stem + '.cpp'), bridge, iris_flags + ('-Oz',))
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=__GLOBAL__sub_I_' + stem + '.cpp', bridge, late])
-    input_objects.append(late)
+         '--globalize-symbol=__GLOBAL__sub_I_' + stem + '.cpp', bridge, iris_late])
+    input_objects.append(iris_late)
 print('Video: IrisMedia with ' + ', '.join(iris_bridges) + ' (exclusive selection)')
 CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
            (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
@@ -1257,8 +1257,12 @@ run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'origina
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
+require(late == OUT / 'NativeLegacyDisplay.late.o', 'primary framebuffer object unexpectedly replaced')
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
+archive_members = run(['xcrun', 'ar', 't', archive], text=True).splitlines()
+for name in ['NativeLegacyDisplay.late.o', *(s + '.late.o' for s in iris_bridges)]:
+    require(archive_members.count(name) == 1, f'expected exactly one {name} in {archive.name}')
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',

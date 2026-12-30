@@ -59,3 +59,42 @@ int main() {
         subprocess.run(cmd+[str(device/'package/VideoToolboxProbe.cpp'),'probe.cpp'],cwd=w,check=True)
         subprocess.run([str(w/('test.exe' if os.name=='nt' else 'test'))],cwd=w,check=True)
     print('PASS: 24 codec publication cases, including readiness, fallback and partial failures')
+
+# Reproduce the production video object loop and archive check without a kernel SDK.
+def check_archive(builder, macos):
+    text=builder[builder.index('for src in iris_platform:'):builder.index("print('Video: IrisMedia with")]
+    text+=builder[builder.index('require(late == OUT'):builder.index("sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'")]
+    out=Path('display')
+    members=[]
+    def run(cmd, **kwargs):
+        if cmd[1:3]==['ar', 'rcs']:
+            members.extend(p.name for p in cmd[4:])
+        if cmd[1:3]==['ar', 't']:
+            return '\n'.join(members)
+        return ''
+    def require(cond, message):
+        if not cond:
+            raise AssertionError(message)
+    main=out/'NativeLegacyDisplay.late.o'
+    scope=dict(run=run,require=require,OUT=out,IRIS=Path('iris'),IRIS_OUT=Path('iris-obj'),
+               llvm=Path('llvm'),obj=out/'NativeLegacyDisplay.o',late=main,archive=out/'fb.a',
+               gop_late=out/'gop.o',keyevents_late=out/'keystore.o',input_objects=[],
+               iris_bridges=['VtParavirt','AppleVideo'] if macos else ['VtParavirt'],
+               iris_platform=[Path('VideoProbe.cpp'),Path('IrisMedia.cpp')],iris_flags=(),
+               compile_cpp=lambda *args:None)
+    exec(compile(text,'video-archive-test','exec'),scope)
+    assert scope['obj']==out/'NativeLegacyDisplay.o' and scope['late']==main
+    assert members.count(main.name)==members.count('VtParavirt.late.o')==1
+    assert members.count('AppleVideo.late.o')==int(macos)
+    return members
+
+builder=(device/'scripts/build-gop-legacy-display-27.py').read_text()
+for macos in (True,False):
+    check_archive(builder,macos)
+    try:
+        check_archive(builder.replace('iris_late','late'),macos)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('regression probe did not catch loss of the primary framebuffer')
+print('PASS: display archive members, including detection of the overwritten framebuffer regression')
