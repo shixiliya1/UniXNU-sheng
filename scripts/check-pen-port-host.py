@@ -36,7 +36,7 @@ def main():
     # Exercise the actual production methods, not a hand-copied scheduling model.
     source = (ROOT / 'package/ShengBattery.cpp').read_text()
     methods = []
-    for marker in ('    void pump() {', '    static void penTick(', '    static void requestAction('):
+    for marker in ('    void syncFwAuthState() {', '    void pump() {', '    static void penTick(', '    static void requestAction('):
         start = source.index(marker)
         end = source.index('{', start) + 1
         depth = 1

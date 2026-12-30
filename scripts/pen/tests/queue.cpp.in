@@ -21,6 +21,8 @@ static int32_t native_battery_stats[16];
 static int (*qcom_ucsi_data_host)()=nullptr;
 static uint32_t (*qcom_ucsi_request_data_host)(uint8_t *)=nullptr;
 extern "C" __attribute__((weak)) bool sheng_dp_is_active(void) { return false; }
+static unsigned fwLogs;
+static void IOLog(const char *, ...) { ++fwLogs; }
 static unsigned sends;
 static uint8_t sent[SHENG_CHARGE_REQUEST_BYTES];
 static int sheng_adsp_send(void *,const void *data,uint32_t size) {
@@ -30,6 +32,7 @@ static constexpr unsigned kRequestMs=2000;
 class ShengBattery : public OSObject {
 public:
     bool wasUp=true,penEnabled=true;
+    uint8_t lastLoggedFwState = 0xffu, lastLoggedFwVariant = 0xffu;
     ShengBattmgr bm;
     ShengChargeAuth auth;
     ShengPenPower penPower;
@@ -46,6 +49,7 @@ public:
 int main() {
     clock_ms=1000;sends=0;ShengBattery p;
     pen_power_begin(&p.penPower,clock_ms);p.pump();
+    assert(fwLogs==1 && p.lastLoggedFwState==p.bm.fw_state && p.lastLoggedFwVariant==p.bm.fw_variant);
     assert(sends==1 && p.penPower.in_flight && p.req.last==500 && pen_power_u32(sent+16)==0x53);
     sheng_battmgr_refresh(&p.bm,0);p.pump();
     assert(sends==1 && !p.bm.in_flight); // battery refresh cannot overlap an outstanding pen request
