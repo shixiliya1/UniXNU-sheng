@@ -50,13 +50,13 @@ def check_driver_source(driver_path: Path) -> None:
     print(f"NativeLegacyDisplay.cpp ProMotion source OK ({driver_path})")
 
 
-def check_legacy_abi() -> None:
+def check_legacy_abi(build: str) -> None:
     spec = importlib.util.spec_from_file_location("gen_board_abi", ROOT / "scripts" / "gen-board-abi.py")
     assert spec and spec.loader
     gen_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen_mod)
 
-    abi = json.loads((ROOT / "scripts" / "legacy-display-26C5035r.json").read_text(encoding="utf-8"))
+    abi = json.loads((ROOT / "scripts" / f"legacy-display-{build}.json").read_text(encoding="utf-8"))
     assert abi["methods"].get("setBlock") == 332, f"Expected setBlock at slot 332, got {abi['methods'].get('setBlock')}"
     assert "opaque332" not in abi["names"], "opaque332 should be replaced by setBlock"
     assert abi["names"].get("setBlock") == ["opaque332_141318", "EP4taskjjPKyjPKhm"]
@@ -71,12 +71,13 @@ def check_legacy_abi() -> None:
         want = int(slots[slot][1], 16)
         got = gen_mod.discriminator(mangled)
         assert got == want, f"Slot {slot} ({base} -> {mangled}) discriminator {got:#x} != {want:#x}"
-    print(f"legacy-display-26C5035r.json ABI OK ({len(abi['names'])} named slots verified, setBlock@332=0x769e)")
+    print(f"legacy-display-{build}.json ABI OK ({len(abi['names'])} named slots verified, setBlock@332=0x769e)")
 
 
 def main(argv: list[str]) -> int:
     check_board_toml()
-    check_legacy_abi()
+    for build in ("26C5035r", "26C91"):
+        check_legacy_abi(build)
     if len(argv) >= 2:
         check_driver_source(Path(argv[1]))
     return 0
