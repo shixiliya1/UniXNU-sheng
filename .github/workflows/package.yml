@@ -28,11 +28,11 @@ on:
         type: boolean
         default: false
       root_storage:
-        description: Must remain false
+        description: "Only for a matched 26C91 system root (no Data initialization)"
         type: boolean
         default: false
       boot_only:
-        description: Must remain true
+        description: "Use true on 26C5035r, false on 26C91 for the matched root"
         type: boolean
         default: true
 
@@ -47,7 +47,7 @@ jobs:
   images:
     if: github.repository == 'shixiliya1/UniXNU-sheng' && github.ref == 'refs/heads/build/sheng-abc'
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 275
     env:
       OS_BUILD: ${{ inputs.profile }}
       UNIXNU_IPSW_JOBS: 16
@@ -57,10 +57,10 @@ jobs:
       EXPECTED_DATA_DBR_SHA256: "1a635f850f095ef8a4c394715ebd06cadab83ff3c34540f9234fdbe2c14c83f7"
       MAX_BOOT_IMAGE_BYTES: "201326592"
     steps:
-      - name: Enforce boot-only upgrade and pin sources
+      - name: Enforce the matched profile and existing Data, then pin sources
         id: refs
         env:
-          SAFE: ${{ !inputs.init_data && !inputs.root_storage && inputs.boot_only && inputs.page_size == '16k' && inputs.ram == '12gb' }}
+          SAFE: ${{ !inputs.init_data && ((inputs.profile == '26C5035r' && !inputs.root_storage && inputs.boot_only) || (inputs.profile == '26C91' && inputs.root_storage && !inputs.boot_only)) && inputs.page_size == '16k' && inputs.ram == '12gb' }}
         run: |
           set -eu
           test "$SAFE" = true
@@ -160,6 +160,7 @@ jobs:
           git -C UniXNU/drivers/NativeMetal rev-parse HEAD | grep -Fxq '0fd42206469453c5cdac58fea0ff612f94b99ee6'
           python3 device/scripts/test-macos-27-3-1-fixtures.py
           python3 device/scripts/check-iris-selection-host.py
+          if [[ "$OS_BUILD" == 26C91 ]]; then python3 device/scripts/root-kit/test_root_kit.py; fi
           python3 device/scripts/check-battery-host.py
           python3 device/scripts/check-charger-auth-host.py
           python3 device/scripts/check-sheng-dp-host.py
@@ -691,7 +692,19 @@ jobs:
           PY
 
 
-      - name: Assemble only the validated 12GB image and manifest
+      - name: Generate and check the matching 26C91 read-only root and its three verified tables
+        if: inputs.profile == '26C91'
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          exec >"$RUNNER_TEMP/sheng-private/root-kit.log" 2>&1
+          df -h .
+          python3 ../device/scripts/root-kit/build_root.py --device ../device --output "$RUNNER_TEMP/root-staging"
+          test -s "$RUNNER_TEMP/root-staging/root.json"
+
+      - name: Assemble the validated 12GB image and manifest
         id: stage
         shell: bash
         env:
@@ -716,7 +729,12 @@ jobs:
           assert not any(v.startswith(('aks-data-identity=', 'passcode-reset=', 'data-reset=')) for v in args)
           assert d['runtime']['inputs']['data_ramdisk']==os.environ['EXPECTED_DATA_DBR_SHA256']
           PY
-          shasum -a 256 boot.img package.manifest.json > SHA256SUMS
+          if [[ "$OS_BUILD" == 26C91 ]]; then
+            cp "$RUNNER_TEMP/root-staging/root.json" root.json
+            shasum -a 256 boot.img package.manifest.json root.json > SHA256SUMS
+          else
+            shasum -a 256 boot.img package.manifest.json > SHA256SUMS
+          fi
 
       - name: Encrypt delivery or failure diagnostics for local verification
         id: seal
@@ -758,7 +776,11 @@ jobs:
           CERT
           if [[ "$READY" == true ]]; then
             bundle=boot
-            tar -C "$RUNNER_TEMP/boot-delivery" -czf "$RUNNER_TEMP/$bundle.tgz" boot.img package.manifest.json SHA256SUMS
+            if [[ "$OS_BUILD" == 26C91 ]]; then
+              tar -C "$RUNNER_TEMP/boot-delivery" -czf "$RUNNER_TEMP/$bundle.tgz" boot.img package.manifest.json SHA256SUMS root.json
+            else
+              tar -C "$RUNNER_TEMP/boot-delivery" -czf "$RUNNER_TEMP/$bundle.tgz" boot.img package.manifest.json SHA256SUMS
+            fi
           else
             bundle=diagnostics
             tar -C "$RUNNER_TEMP/sheng-private" -czf "$RUNNER_TEMP/$bundle.tgz" .
@@ -767,6 +789,20 @@ jobs:
           "$ssl" cms -encrypt -binary -aes-256-gcm -in "$RUNNER_TEMP/$bundle.tgz" -outform DER -out "$dst/$bundle.cms" -recip "$RUNNER_TEMP/recipient.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
           test -s "$dst/$bundle.cms"
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          if [[ "$READY" == true && "$OS_BUILD" == 26C91 ]]; then
+            i=0
+            for part in "$RUNNER_TEMP"/root-staging/root-*.zst; do
+              test -s "$part"
+              name=$(printf "root-%03d.zst" "$i")
+              test "$(basename "$part")" = "$name"
+              "$ssl" cms -encrypt -binary -aes-256-gcm -in "$part" -outform DER -out "$dst/$name.cms" -recip "$RUNNER_TEMP/recipient.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+              test -s "$dst/$name.cms"
+              rm -- "$part"
+              i=$((i+1))
+            done
+            test "$i" -gt 0 && test "$i" -le 38 || exit 2
+            echo "parts=$i" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish ciphertext only
         if: ${{ !cancelled() && steps.seal.outcome == 'success' }}
@@ -774,6 +810,386 @@ jobs:
         with:
           name: sheng-${{ steps.seal.outputs.bundle }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sealed/${{ steps.seal.outputs.bundle }}.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 000
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 0 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-000
+          path: ${{ runner.temp }}/sealed/root-000.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 001
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 1 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-001
+          path: ${{ runner.temp }}/sealed/root-001.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 002
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 2 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-002
+          path: ${{ runner.temp }}/sealed/root-002.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 003
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 3 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-003
+          path: ${{ runner.temp }}/sealed/root-003.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 004
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 4 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-004
+          path: ${{ runner.temp }}/sealed/root-004.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 005
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 5 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-005
+          path: ${{ runner.temp }}/sealed/root-005.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 006
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 6 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-006
+          path: ${{ runner.temp }}/sealed/root-006.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 007
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 7 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-007
+          path: ${{ runner.temp }}/sealed/root-007.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 008
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 8 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-008
+          path: ${{ runner.temp }}/sealed/root-008.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 009
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 9 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-009
+          path: ${{ runner.temp }}/sealed/root-009.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 010
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 10 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-010
+          path: ${{ runner.temp }}/sealed/root-010.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 011
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 11 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-011
+          path: ${{ runner.temp }}/sealed/root-011.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 012
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 12 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-012
+          path: ${{ runner.temp }}/sealed/root-012.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 013
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 13 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-013
+          path: ${{ runner.temp }}/sealed/root-013.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 014
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 14 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-014
+          path: ${{ runner.temp }}/sealed/root-014.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 015
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 15 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-015
+          path: ${{ runner.temp }}/sealed/root-015.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 016
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 16 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-016
+          path: ${{ runner.temp }}/sealed/root-016.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 017
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 17 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-017
+          path: ${{ runner.temp }}/sealed/root-017.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 018
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 18 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-018
+          path: ${{ runner.temp }}/sealed/root-018.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 019
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 19 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-019
+          path: ${{ runner.temp }}/sealed/root-019.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 020
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 20 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-020
+          path: ${{ runner.temp }}/sealed/root-020.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 021
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 21 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-021
+          path: ${{ runner.temp }}/sealed/root-021.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 022
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 22 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-022
+          path: ${{ runner.temp }}/sealed/root-022.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 023
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 23 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-023
+          path: ${{ runner.temp }}/sealed/root-023.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 024
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 24 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-024
+          path: ${{ runner.temp }}/sealed/root-024.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 025
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 25 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-025
+          path: ${{ runner.temp }}/sealed/root-025.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 026
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 26 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-026
+          path: ${{ runner.temp }}/sealed/root-026.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 027
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 27 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-027
+          path: ${{ runner.temp }}/sealed/root-027.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 028
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 28 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-028
+          path: ${{ runner.temp }}/sealed/root-028.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 029
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 29 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-029
+          path: ${{ runner.temp }}/sealed/root-029.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 030
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 30 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-030
+          path: ${{ runner.temp }}/sealed/root-030.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 031
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 31 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-031
+          path: ${{ runner.temp }}/sealed/root-031.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 032
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 32 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-032
+          path: ${{ runner.temp }}/sealed/root-032.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 033
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 33 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-033
+          path: ${{ runner.temp }}/sealed/root-033.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 034
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 34 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-034
+          path: ${{ runner.temp }}/sealed/root-034.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 035
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 35 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-035
+          path: ${{ runner.temp }}/sealed/root-035.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 036
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 36 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-036
+          path: ${{ runner.temp }}/sealed/root-036.zst.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload encrypted root segment 037
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && steps.seal.outputs.bundle == 'boot' && inputs.profile == '26C91' && steps.seal.outputs.parts > 37 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-root-${{ github.run_id }}-${{ github.run_attempt }}-037
+          path: ${{ runner.temp }}/sealed/root-037.zst.cms
           if-no-files-found: error
           compression-level: 0
           retention-days: 1

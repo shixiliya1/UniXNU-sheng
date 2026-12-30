@@ -780,6 +780,13 @@ revision = "fc7d87db2d6136eced64d906e7a7fc723e0c140e"
 command = "python3 scripts/configure-dualboot.py --check && python3 scripts/check-vmm-hide-policy-host.py"
 result = "The single-layer macOS dual-boot configuration restores the 184-byte process list from d3f18ea. Only WindowServer was removed from the 5ec0ca9 list. The 967-byte boot command line adds log-display=1 and retains dpu-layers=1 and gpu-ifpc=0. Frame presentation needs a device test."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-iris-selection-host.py"
+revision = "de09dd44a836e3d1cb46aeeb73c151540f21b5cb"
+command = "python3 scripts/check-iris-selection-host.py && python3 scripts/test-macos-27-3-1-fixtures.py"
+result = "Production VideoToolboxProbe.cpp passed 24 mocked dispatch cases. The native AppleAVD and AppleAVE2Driver bridge and the previous paravirtualized transport are selected exclusively. Both 26C5035r and 26C91 match the 12 GiB dual-boot layout in the profile tests. End-to-end media acceleration and hardware boot still need target testing."
+
 [[area]]
 id = "input"
 status = "implemented"
