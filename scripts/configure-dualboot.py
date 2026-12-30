@@ -20,9 +20,9 @@ USERDATA_HEADER = '["os_overrides"."macos-27.3-26C5035r"."userdata"]'
 RUNTIME_HEADER = '["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]'
 
 
-def effective_config(doc):
+def effective_config(doc, profile=MACOS_PROFILE):
     base_ud = doc.get('userdata', {})
-    mac = doc.get('os_overrides', {}).get(MACOS_PROFILE, {})
+    mac = doc.get('os_overrides', {}).get(profile, {})
     mac_ud = mac.get('userdata', {})
     payload = mac.get('payload', {})
     runtime = payload.get('runtime', {})
@@ -178,6 +178,12 @@ def main():
     if args.check and not args.plan and args.first_lba is None and args.data_gib is None:
         cfg = effective_config(doc)
         errors = validate_config(cfg)
+        for profile in ('macos-27.3.1-26C91',):
+            if profile in doc.get('os_overrides', {}):
+                other = effective_config(doc, profile)
+                errors.extend(f'{profile}: {e}' for e in validate_config(other))
+                if other != cfg:
+                    errors.append(f'{profile}: dual-boot geometry or kernel arguments differ')
         if errors:
             for err in errors:
                 print(f'ERROR: {err}', file=sys.stderr)
@@ -228,6 +234,12 @@ def main():
             },
         )
     new_text = replace_section_kv(new_text, RUNTIME_HEADER, {'data_gib': data_gib})
+    if 'macos-27.3.1-26C91' in doc.get('os_overrides', {}):
+        if lba_updated:
+            new_text = replace_section_kv(new_text, USERDATA_HEADER.replace(MACOS_PROFILE, 'macos-27.3.1-26C91'),
+                                          {'first_lba': first_lba, 'last_lba': last_lba, 'lba_bytes': lba_bytes, 'partition': 'unixnu'})
+        new_text = replace_section_kv(new_text, RUNTIME_HEADER.replace(MACOS_PROFILE, 'macos-27.3.1-26C91'),
+                                      {'data_gib': data_gib})
 
     new_doc = tomllib.loads(new_text)
     new_cfg = effective_config(new_doc)
